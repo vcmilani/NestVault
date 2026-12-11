@@ -160,6 +160,10 @@
       <option value="fast">Recursiva — uma listagem única (mais rápida quando funciona)</option>
     </select>
 
+    <label class="field-label" for="mExclude">Pastas excluídas (opcional, uma por linha)</label>
+    <textarea class="field-input" id="mExclude" rows="3" autocomplete="off" style="resize:vertical;font-family:var(--mono)"
+      placeholder="Caminho a partir da pasta do job. Ex: Pasta compartilhada"></textarea>
+
     <div class="toggle-wrap">
       <input type="checkbox" id="mEnabled" checked>
       <label class="toggle-label" for="mEnabled">Habilitado</label>
@@ -363,6 +367,7 @@
     document.getElementById('mLabel').value   = job ? job.target_label : '';
     document.getElementById('mCron').value    = job ? (job.cron_expr || '') : '';
     document.getElementById('mStrategy').value = job ? (job.strategy || 'auto') : 'auto';
+    document.getElementById('mExclude').value  = job ? (job.exclude_paths || []).join('\n') : '';
     document.getElementById('mEnabled').checked = job ? job.enabled : true;
 
     document.getElementById('jobModal').classList.add('open');
@@ -447,6 +452,8 @@
     const cron_expr    = document.getElementById('mCron').value.trim() || null;
     const enabled      = document.getElementById('mEnabled').checked;
     const strategy     = document.getElementById('mStrategy').value;
+    const exclude_paths = document.getElementById('mExclude').value
+      .split('\n').map(p => p.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean);
 
     if (!remote_name)  { errEl.textContent = 'Selecione um remote'; errEl.classList.add('visible'); return; }
     if (!display_name) { errEl.textContent = 'Informe o nome de exibição'; errEl.classList.add('visible'); return; }
@@ -455,7 +462,7 @@
     const btn = document.getElementById('modalSaveBtn');
     btn.disabled = true; btn.textContent = 'Salvando...';
 
-    const body = {remote_name, remote_path, display_name, target_label, cron_expr, enabled, strategy};
+    const body = {remote_name, remote_path, display_name, target_label, cron_expr, enabled, strategy, exclude_paths};
     const [url, method] = _editingJobId
       ? [`/rclone/jobs/${_editingJobId}`, 'PATCH']
       : ['/rclone/jobs', 'POST'];

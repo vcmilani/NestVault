@@ -187,6 +187,49 @@ async def _sleep_before_retry(attempt: int, err_msg: str, what: str) -> None:
     await asyncio.sleep(delay)
 
 
+
+# ---------------------------------------------------------------------------
+# Pastas excluídas por job
+# ---------------------------------------------------------------------------
+
+def job_excludes(raw: str | None) -> list[str]:
+    """Lista de pastas excluídas gravada no job (JSON), normalizada."""
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        return []
+    return normalize_excludes(items if isinstance(items, list) else [])
+
+
+def normalize_excludes(paths) -> list[str]:
+    """Sem barras nas pontas, sem vazios nem repetidos, na ordem dada."""
+    out: list[str] = []
+    for p in paths:
+        p = str(p).strip().strip("/")
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+_GLOB_SPECIAL = re.compile(r"([*?\[\]{}\\])")
+
+
+def _exclude_flags(excludes: list[str]) -> list[str]:
+    """--exclude ancorado na raiz do job para cada pasta. A regra termina em /**,
+    o que faz o rclone nem entrar na pasta (não só filtrar o resultado): é isso
+    que evita o erro de listagem de uma pasta que o backend recusa."""
+    flags: list[str] = []
+    for p in excludes:
+        flags += ["--exclude", "/" + _GLOB_SPECIAL.sub(r"\\\1", p) + "/**"]
+    return flags
+
+
+def _is_excluded(rel_path: str, excludes: list[str]) -> bool:
+    return any(rel_path == p or rel_path.startswith(p + "/") for p in excludes)
+
+
 @dataclass
 class RcloneFileEntry:
     path: str    # relativo à raiz do remote_path configurado no job
@@ -414,7 +457,7 @@ async def list_dir_one_level(
 
 async def list_files_recursive(
     remote_name: str, remote_path: str, *, retries: int = 3,
-    errors: list[str] | None = None,
+    errors: list[str] | None = None, excludes: list[str] | None = None,
 ) -> list[RcloneFileEntry]:
     """Lista todos os arquivos recursivamente (caminho rápido — uma chamada).
 
@@ -437,6 +480,7 @@ async def list_files_recursive(
         exclude_flags: list[str] = []
         for folder in _ONEDRIVE_PROTECTED_FOLDERS:
             exclude_flags += ["--exclude", f"{folder}/**"]
+        exclude_flags += _exclude_flags(excludes or [])
         stdout, stderr, rc = await _run_lsjson(
             "--recursive", "--fast-list",
             "--drive-skip-dangling-shortcuts",
@@ -483,6 +527,8 @@ async def list_files_recursive(
             continue
         if Path(item["Path"]).name in _IGNORED_SYSTEM_FILES:
             continue
+        if excludes and _is_excluded(item["Path"], excludes):
+            continue  # defensivo: o --exclude já impede o rclone de listar
         top_folder = item["Path"].split("/")[0]
         if top_folder in _ONEDRIVE_PROTECTED_FOLDERS:
             filtered_protected.add(top_folder)
@@ -1243,6 +1289,9 @@ async def _run_walk_strategy(job: RcloneBackupJob, db) -> None:
         remote_name = job.remote_name
         remote_path = job.remote_path
         version_id  = version.id
+        excludes    = job_excludes(job.exclude_paths)
+        if excludes:
+            log.info(f"[rclone-runner] Pastas excluídas do job: {excludes}")
         _release_connection(db)
 
         # Filas limitadas: sem maxsize o lister enfileirava o remote inteiro em
@@ -1266,6 +1315,10 @@ async def _run_walk_strategy(job: RcloneBackupJob, db) -> None:
                 if basename in _ONEDRIVE_PROTECTED_FOLDERS or basename in _ICLOUD_PHOTOS_PROTECTED_FOLDERS:
                     log.info(f"[rclone] pasta protegida ignorada (fila do checkpoint): {rel_dir!r}")
                     done_dirs.add(rel_dir)   # persistido pelo consumer no próximo save
+                    continue
+                if excludes and _is_excluded(rel_dir, excludes):
+                    log.info(f"[rclone] pasta excluída no job ignorada: {rel_dir!r}")
+                    done_dirs.add(rel_dir)
                     continue
                 return rel_dir
             return None
@@ -1587,6 +1640,7 @@ async def _run_fast_strategy(job: RcloneBackupJob, db) -> None:
         remote_name = job.remote_name
         remote_path = job.remote_path
         version_id  = version.id
+        excludes    = job_excludes(job.exclude_paths)
 
         # Lista arquivos no remote. `errors` já entra aqui para receber uma
         # listagem parcial: com pastas faltando a versão precisa terminar
@@ -1595,8 +1649,10 @@ async def _run_fast_strategy(job: RcloneBackupJob, db) -> None:
         unavailable: list[str] = []   # permissão/atalho — não impedem "done"
         log.info(f"[rclone-runner] Listando {remote_name}:{remote_path}")
         _release_connection(db)
+        if excludes:
+            log.info(f"[rclone-runner] Pastas excluídas do job: {excludes}")
         all_files = await list_files_recursive(
-            remote_name, remote_path, errors=errors
+            remote_name, remote_path, errors=errors, excludes=excludes
         )
         total = len(all_files)
         total_size = sum(e.size for e in all_files)

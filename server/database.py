@@ -407,6 +407,9 @@ class RcloneBackupJob(Base):
     # Estratégia de listagem: "auto" (decide por backend), "walk" (incremental
     # dir a dir) ou "fast" (recursiva única) — força a escolha por job.
     strategy         = Column(String, nullable=False, default="auto", server_default="auto")
+    # Pastas fora do backup, relativas a remote_path: JSON com a lista de caminhos
+    # (ex.: uma pasta compartilhada que o iCloud recusa listar com HTTP 400).
+    exclude_paths    = Column(Text, nullable=True)
     last_run_at      = Column(DateTime, nullable=True)
     last_run_status  = Column(String, nullable=True)
     last_run_message = Column(String, nullable=True)
@@ -611,6 +614,8 @@ def init_db():
         ("backup_versions", "sum_modified",        "INTEGER"),
         ("backup_versions", "sum_removed",         "INTEGER"),
         ("backup_versions", "sum_prev_id",         "INTEGER"),
+        # v10.5.1: pastas excluídas por job rclone.
+        ("rclone_backup_jobs", "exclude_paths",    "TEXT"),
     ):
         with engine.connect() as conn:
             try:

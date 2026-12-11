@@ -1365,6 +1365,7 @@ Campos:
 | `target_label` | Label NestVault de destino (criado automaticamente se não existir) |
 | `cron_expr` | Expressão cron com 5 campos (veja [Cron](#cron)). Omita para execução manual |
 | `enabled` | `true` ativa o agendamento |
+| `exclude_paths` | *(v10.5.1)* Lista de pastas fora do backup, relativas a `remote_path` (ex: `["Pasta compartilhada"]`). O rclone nem entra nelas, então uma pasta que o backend recusa listar, como uma pasta compartilhada no iCloud que responde `HTTP 400`, deixa de marcar o job como PARTIAL. Também editável na tela do job, uma pasta por linha |
 
 Executar manualmente:
 
