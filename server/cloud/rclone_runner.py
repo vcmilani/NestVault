@@ -144,17 +144,32 @@ def _short_reason(err_msg: str) -> str:
 
 
 def _parse_lsjson(stdout: bytes) -> list[dict]:
-    """Entradas do stdout do lsjson, ou [] se a saída não for JSON utilizável.
+    """Entradas do stdout do lsjson, inclusive de um run que falhou no meio.
 
-    O rclone fecha o array mesmo quando aborta com erro em alguns diretórios,
-    então a saída de um run que falhou parcialmente ainda é JSON válido com tudo
-    que ele conseguiu listar.
+    Quando algum diretório dá erro, o lsJSON do rclone retorna ANTES de escrever
+    o "]" final (cmd/lsjson/lsjson.go): o stdout fica `[\\n{...},\\n{...}` sem
+    fechar, e um json.loads do todo falha — antes isso virava [] e o job inteiro
+    morria mesmo com quase tudo listado. Como cada item é um json.Marshal
+    compacto numa linha própria (separados por ",\\n"), o fallback lê linha a
+    linha e descarta só uma eventual linha cortada.
     """
     try:
         items = json.loads(stdout or b"[]")
+        return items if isinstance(items, list) else []
     except (ValueError, TypeError):
-        return []
-    return items if isinstance(items, list) else []
+        pass
+    items = []
+    for line in (stdout or b"").splitlines():
+        line = line.strip().rstrip(b",")
+        if not line.startswith(b"{"):
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            items.append(item)
+    return items
 
 
 async def _sleep_before_retry(attempt: int, err_msg: str, what: str) -> None:

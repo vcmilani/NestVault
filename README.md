@@ -1,4 +1,4 @@
-# 🗄️ NestVault  `v10.5.0`
+# 🗄️ NestVault  `v10.5.1`
 
 Sistema de backup com **versionamento**, **deduplicação de conteúdo** e **backup por usuário** — cada conta só cria, lista e restaura seus próprios backups.
 
