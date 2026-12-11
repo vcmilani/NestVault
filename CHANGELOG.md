@@ -4,6 +4,10 @@ Histórico de versões do NestVault. Veja o [README](README.md) para instalaçã
 
 ---
 
+**v10.5.2** — jobs **rclone** ganham **pastas excluídas**.
+
+Uma pasta compartilhada no iCloud Drive respondia `HTTP 400` à listagem em todas as tentativas. Desde a v10.5.1 o resto da listagem é aproveitado, mas a versão ainda fechava `incomplete` e o job ficava PARTIAL para sempre. Agora cada job tem uma lista de pastas fora do backup (`exclude_paths` na API; na tela do job, uma por linha), relativas à pasta do job. Na listagem recursiva elas viram `--exclude "/pasta/**"`, o que faz o rclone nem entrar nelas. No walk incremental, elas nunca são listadas, inclusive quando já estavam na fila de um checkpoint. Nenhuma ação manual: a coluna nova é criada no boot.
+
 **v10.5.1** — backups **rclone** aproveitam a listagem parcial quando algumas pastas dão erro, em vez de falhar inteiros.
 
 Quando o `rclone lsjson` encontra erro em algum diretório (ex.: `HTTP error 400` do iCloud Drive em subpastas de uma pasta), ele não fecha o array JSON no stdout. O parser tentava ler a saída inteira como JSON, falhava e tratava como "nada listado". Com isso, o job morria com `rclone lsjson falhou (1)` mesmo com quase tudo listado. Agora o parser lê a saída linha a linha e aproveita os itens completos. A versão termina como `incomplete`, com o motivo registrado.

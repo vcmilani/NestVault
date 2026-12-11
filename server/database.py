@@ -614,7 +614,7 @@ def init_db():
         ("backup_versions", "sum_modified",        "INTEGER"),
         ("backup_versions", "sum_removed",         "INTEGER"),
         ("backup_versions", "sum_prev_id",         "INTEGER"),
-        # v10.5.1: pastas excluídas por job rclone.
+        # v10.5.2: pastas excluídas por job rclone.
         ("rclone_backup_jobs", "exclude_paths",    "TEXT"),
     ):
         with engine.connect() as conn:
