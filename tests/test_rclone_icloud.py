@@ -336,8 +336,15 @@ _LSJSON_OK = (
     b'{"Path":"z/f2.txt","Name":"f2.txt","Size":4,"ModTime":"2026-09-09T08:00:00Z","IsDir":false}\n'
     b']\n'
 )
-# Stderr real do job 8: o rclone aborta em 2 diretórios mas fecha o array JSON
-# com tudo que já tinha listado.
+# Stdout real de um lsjson que falhou: o rclone retorna antes do "]" final
+# (cmd/lsjson/lsjson.go), então o array fica aberto.
+_LSJSON_PARTIAL = (
+    b'[\n'
+    b'{"Path":"a/f1.txt","Name":"f1.txt","Size":3,"ModTime":"2026-09-09T08:00:00Z","IsDir":false},\n'
+    b'{"Path":"z","Name":"z","Size":-1,"ModTime":"2026-09-09T08:00:00Z","IsDir":true},\n'
+    b'{"Path":"z/f2.txt","Name":"f2.txt","Size":4,"ModTime":"2026-09-09T08:00:00Z","IsDir":false}'
+)
+# Stderr real do job 8: o rclone aborta em 2 diretórios.
 _LSJSON_421 = (
     b'2026/09/09 08:14:13 ERROR : Documents/x: error listing: HTTP error 421 '
     b'(421 Misdirected Request) returned body: "{\\"reason\\":\\"Invalid global session\\"}"\n'

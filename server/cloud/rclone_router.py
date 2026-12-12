@@ -4,6 +4,7 @@ Endpoints montados em /rclone — paralelos ao /cloud existente.
 Não há OAuth: o usuário configura os remotes via `rclone config` no servidor.
 """
 import asyncio
+import json
 import re
 import logging
 from typing import Optional
@@ -59,6 +60,8 @@ class RcloneJobCreate(BaseModel):
     cron_expr: Optional[str] = None
     enabled: bool = True
     strategy: str = "auto"
+    # Pastas fora do backup, relativas a remote_path (uma por item).
+    exclude_paths: list[str] = []
 
     @field_validator("remote_name")
     @classmethod
@@ -89,6 +92,7 @@ class RcloneJobUpdate(BaseModel):
     cron_expr: Optional[str] = None
     enabled: Optional[bool] = None
     strategy: Optional[str] = None
+    exclude_paths: Optional[list[str]] = None
 
     @field_validator("cron_expr")
     @classmethod
@@ -112,6 +116,7 @@ class RcloneJobOut(BaseModel):
     cron_expr: Optional[str]
     enabled: bool
     strategy: str
+    exclude_paths: list[str] = []
     last_run_at: Optional[str]
     last_run_status: Optional[str]
     last_run_message: Optional[str]
@@ -130,11 +135,23 @@ def _job_out(j: RcloneBackupJob) -> RcloneJobOut:
         cron_expr=j.cron_expr,
         enabled=j.enabled,
         strategy=j.strategy,
+        exclude_paths=job_excludes(j.exclude_paths),
         last_run_at=str(j.last_run_at) if j.last_run_at else None,
         last_run_status=j.last_run_status,
         last_run_message=j.last_run_message,
         created_at=str(j.created_at),
     )
+
+
+def job_excludes(raw: Optional[str]) -> list[str]:
+    from cloud.rclone_runner import job_excludes as _parse
+    return _parse(raw)
+
+
+def _dump_excludes(paths: list[str]) -> Optional[str]:
+    from cloud.rclone_runner import normalize_excludes
+    norm = normalize_excludes(paths)
+    return json.dumps(norm, ensure_ascii=False) if norm else None
 
 
 def _require_job(job_id: int, db: Session) -> RcloneBackupJob:
@@ -201,6 +218,7 @@ def create_job(req: RcloneJobCreate, db: Session = Depends(get_db)):
         cron_expr=req.cron_expr,
         enabled=req.enabled,
         strategy=req.strategy,
+        exclude_paths=_dump_excludes(req.exclude_paths),
     )
     db.add(job)
     db.flush()  # atribui job.id sem commitar — precisa dele para agendar antes de persistir
@@ -244,6 +262,8 @@ def update_job(job_id: int, req: RcloneJobUpdate, db: Session = Depends(get_db))
         job.enabled = req.enabled
     if req.strategy is not None:
         job.strategy = req.strategy
+    if req.exclude_paths is not None:
+        job.exclude_paths = _dump_excludes(req.exclude_paths)
 
     # Agenda ANTES do commit (mesmo motivo do create_job): se scheduler.add_job falhar,
     # db.rollback() desfaz as mutações acima e a API responde 400 sem deixar o job

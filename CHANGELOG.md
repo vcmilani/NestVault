@@ -4,6 +4,14 @@ Histórico de versões do NestVault. Veja o [README](README.md) para instalaçã
 
 ---
 
+**v10.5.2** — jobs **rclone** ganham **pastas excluídas**.
+
+Uma pasta compartilhada no iCloud Drive respondia `HTTP 400` à listagem em todas as tentativas. Desde a v10.5.1 o resto da listagem é aproveitado, mas a versão ainda fechava `incomplete` e o job ficava PARTIAL para sempre. Agora cada job tem uma lista de pastas fora do backup (`exclude_paths` na API; na tela do job, uma por linha), relativas à pasta do job. Na listagem recursiva elas viram `--exclude "/pasta/**"`, o que faz o rclone nem entrar nelas. No walk incremental, elas nunca são listadas, inclusive quando já estavam na fila de um checkpoint. Nenhuma ação manual: a coluna nova é criada no boot.
+
+**v10.5.1** — backups **rclone** aproveitam a listagem parcial quando algumas pastas dão erro, em vez de falhar inteiros.
+
+Quando o `rclone lsjson` encontra erro em algum diretório (ex.: `HTTP error 400` do iCloud Drive em subpastas de uma pasta), ele não fecha o array JSON no stdout. O parser tentava ler a saída inteira como JSON, falhava e tratava como "nada listado". Com isso, o job morria com `rclone lsjson falhou (1)` mesmo com quase tudo listado. Agora o parser lê a saída linha a linha e aproveita os itens completos. A versão termina como `incomplete`, com o motivo registrado.
+
 **v10.5.0** — a página de **Estatísticas** para de reler `version_files` inteira a cada recálculo.
 
 - **Resumo por versão.** Uma versão finalizada não muda mais. Então o nº de arquivos, os bytes lógicos e o diff contra a anterior (adicionados, modificados, removidos) são calculados uma vez e guardados em colunas novas de `backup_versions` (`sum_*`, criadas no boot). Deles saem a deduplicação, a tendência de 30 dias, as alterações por dia e o top backups, como somas instantâneas. Antes, cada um desses números varria a tabela inteira (milhões de linhas). Versões em andamento, incompletas e as pastas do Cloud continuam calculadas na hora, porque ainda podem receber arquivos.
