@@ -1,5 +1,5 @@
 """
-NestVault  v10.5.2
+NestVault  v10.6.0
 Otimizacoes de performance:
 - Upload faz streaming para disco (nao carrega na RAM)
 - Hash calculado durante o stream (single-pass)
@@ -366,8 +366,15 @@ def _should_process_ssd_moves(db: Session) -> bool:
     servidor com backups frequentes de labels diferentes ele nunca envelhecia o
     bastante e o cache só era drenado ao bater no teto de ssd_cache.max_gb.
     """
+    # Sem nenhum HDD (discos travados depois de uma queda de energia) não há
+    # para onde mover — o worker só abriria um job vazio a cada 30s.
+    if not storage.writable_volumes():
+        return False
     if _has_active_backup(db):
         return False
+    # Um disco acabou de voltar: drena o que se acumulou sem esperar o idle delay.
+    if storage.drain_requested.is_set():
+        return True
     if storage.ssd_cache_write_dir(db) is None:
         return True
     idle_seconds = seconds_since_backup_activity()
@@ -466,6 +473,7 @@ def _process_ssd_moves_worker(*, recovery: bool) -> None:
         recovered = storage.recover_stuck_ssd_files(db) if recovery else 0
         total_pending = storage.active_ssd_moves_query(db).count()
         if not total_pending:
+            storage.drain_requested.clear()
             if not recovery:
                 storage.reconcile_orphaned_ssd_copies(db)
             return
@@ -496,6 +504,8 @@ def _process_ssd_moves_worker(*, recovery: bool) -> None:
                 db.commit()
                 invalidate_activity()
         storage.reconcile_orphaned_ssd_copies(db)
+        if storage.active_ssd_moves_query(db).count() == 0:
+            storage.drain_requested.clear()
         labels = _backup_labels_for_sha256s(db, all_moved)
         total_bytes = _total_size_for_sha256s(db, all_moved)
         label_str = ", ".join(labels) if labels else "—"
@@ -620,7 +630,7 @@ async def lifespan(_: FastAPI):
 # /docs, /redoc e /openapi.json ficam fechados por padrão (server.expose_docs):
 # descreviam toda a API, com nomes de headers e rotas, sem login.
 _DOCS = {} if config.get("server.expose_docs") else {"docs_url": None, "redoc_url": None, "openapi_url": None}
-app = FastAPI(title="NestVault", version="10.5.2", lifespan=lifespan, **_DOCS)
+app = FastAPI(title="NestVault", version="10.6.0", lifespan=lifespan, **_DOCS)
 app.include_router(rclone_router, prefix="/rclone", tags=["rclone"])
 app.include_router(cloud_ui_router, prefix="/cloud", tags=["cloud"])
 
@@ -4189,14 +4199,7 @@ def _store_new_content(
     try:
         db.add(fc)
         if use_ssd:
-            db.add(FileContentCopy(sha256=sha256, stored_at=str(dest), volume_path=str(ssd_dir)))
-            hdd_dest = volume / "_content" / sha256[:2] / sha256
-            db.add(SsdCachePendingMove(
-                sha256=sha256,
-                ssd_path=str(dest),
-                dest_volume=str(volume),
-                dest_path=str(hdd_dest),
-            ))
+            storage.register_ssd_cached_content(db, sha256, dest, volume)
         else:
             db.add(FileContentCopy(sha256=sha256, stored_at=str(dest), volume_path=str(volume)))
         db.flush()

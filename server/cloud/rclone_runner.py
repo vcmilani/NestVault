@@ -590,14 +590,39 @@ def _register_version_file_sync(version_id: int, entry, sha256: str) -> None:
         db.close()
 
 
+def _pick_write_target() -> tuple["Path | None", "Path | None"]:
+    """(hdd, ssd) do próximo lote. Bloqueante (statvfs + query) — via to_thread.
+
+    Mesmo critério do /upload: grava no SSD cache quando ele está habilitado e
+    dentro do teto, e o worker de move leva ao HDD depois. Sem nenhum HDD
+    disponível (discos LUKS travados depois de uma queda de energia), o teto
+    ssd_cache.max_gb é ignorado e o SSD segura os backups até o piso de espaço
+    livre — os moves rodam quando os discos voltarem.
+
+    hdd=None significa "nenhum disco de backup disponível"."""
+    hdd = storage.pick_volume() if storage.writable_volumes() else None
+    db = SessionLocal()
+    try:
+        ssd = storage.ssd_cache_write_dir(db, over_budget=hdd is None)
+    finally:
+        db.close()
+    if hdd is None and ssd is None:
+        raise RuntimeError(
+            "Discos de backup indisponíveis e SSD cache sem espaço (ou desabilitado) "
+            "— o backup será retomado quando os discos voltarem"
+        )
+    return hdd, ssd
+
+
 def _process_file_sync(
     version_id: int,
     entry,
     tmp_path: Path,
     sha256: str,
     size: int,
-    volume: Path,
+    volume: "Path | None",
     enc_key: bytes | None,
+    ssd: "Path | None" = None,
 ) -> None:
     """Dedup, store, encrypt, replicate e registro no banco de um arquivo baixado.
     Bloqueante (I/O + criptografia) — roda via asyncio.to_thread com Session
@@ -607,7 +632,10 @@ def _process_file_sync(
     do arquivo baixado quando não há nenhuma — antes o VersionFile era registrado
     apontando para um conteúdo que podia já não existir em disco), o conteúdo
     novo só é registrado depois de conferido (decifrar + re-hashear), e um
-    registro concorrente do mesmo sha256 não derruba o arquivo."""
+    registro concorrente do mesmo sha256 não derruba o arquivo.
+
+    volume é o HDD de destino (None com todos os discos fora do ar); ssd, quando
+    dado, é onde o conteúdo novo é gravado — com pendência de move para o HDD."""
     # Job rclone também é atividade de backup: mantém o gate de ociosidade do SSD
     # cache ciente do tráfego de disco que ele gera (ver _should_process_ssd_moves).
     mark_backup_activity()
@@ -616,12 +644,18 @@ def _process_file_sync(
         fc = db.get(FileContent, sha256)
         replica_source = None
         if fc is not None:
+            # Um reparo grava no próprio local do lote: o SSD só serve se ele
+            # for o único lugar disponível (reparo no SSD sem pendência viraria
+            # órfão para a reconciliação recriar depois).
             replica_source = storage.dedup_or_repair(
-                db, fc, tmp_path, volume, what=f"rclone {entry.path!r}",
+                db, fc, tmp_path, volume if volume is not None else ssd,
+                what=f"rclone {entry.path!r}", trust_degraded=volume is None,
             )
             db.commit()
         else:
-            replica_source = _store_new_content_sync(db, sha256, size, tmp_path, volume, enc_key)
+            replica_source = _store_new_content_sync(
+                db, sha256, size, tmp_path, volume, enc_key, ssd=ssd,
+            )
         if replica_source is not None:
             storage.ensure_replicas(sha256, replica_source, db)
             db.commit()
@@ -632,17 +666,22 @@ def _process_file_sync(
 
 
 def _store_new_content_sync(db, sha256: str, size: int, tmp_path: Path,
-                            volume: Path, enc_key: bytes | None) -> Path | None:
+                            volume: "Path | None", enc_key: bytes | None,
+                            ssd: "Path | None" = None) -> Path | None:
     """Grava e registra conteúdo novo. Retorna o path para réplicas, ou None se
-    um registro concorrente do mesmo sha256 (outro job, um /upload) venceu."""
+    um registro concorrente do mesmo sha256 (outro job, um /upload) venceu ou
+    se o conteúdo foi para o SSD cache (as réplicas saem do move para o HDD)."""
     from sqlalchemy.exc import IntegrityError
 
-    dest = storage.content_path(sha256, volume)
+    dest = storage.ssd_content_path(sha256) if ssd is not None else storage.content_path(sha256, volume)
     storage.stage_content(tmp_path, dest, sha256, bool(enc_key), enc_key)
     try:
         db.add(FileContent(sha256=sha256, stored_at=str(dest), size=size, encrypted=bool(enc_key)))
         db.flush()
-        storage.insert_copy_row(db, sha256, str(dest), str(volume))
+        if ssd is not None:
+            storage.register_ssd_cached_content(db, sha256, dest, volume)
+        else:
+            storage.insert_copy_row(db, sha256, str(dest), str(volume))
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -655,7 +694,7 @@ def _store_new_content_sync(db, sha256: str, size: int, tmp_path: Path,
             dest.unlink(missing_ok=True)
         log.info(f"[rclone] {sha256[:8]}… registrado em paralelo por outro processo — usando o existente")
         return None
-    return dest
+    return None if ssd is not None else dest
 
 
 # ---------------------------------------------------------------------------
@@ -834,8 +873,12 @@ async def _download_batch(
     e são enfileirados como ("miss", entry) para que o walk consiga fechar o
     diretório dono deles.
     """
-    volume = storage.pick_volume()
-    staging = Path(tempfile.mkdtemp(dir=volume, prefix="_rclone_stage_"))
+    volume, ssd = await asyncio.to_thread(_pick_write_target)
+    # Staging e temporários ficam onde o conteúdo vai ser gravado: no mesmo FS o
+    # move do staging para o tmp é um rename. É também o que mantém um lote longe
+    # de um disco fora do ar.
+    write_dir = ssd if ssd is not None else volume
+    staging = Path(tempfile.mkdtemp(dir=write_dir, prefix="_rclone_stage_"))
     ff_path = Path(f"{staging}.files")
     batch_bytes = sum(e.size for e in batch)
     log.info(
@@ -884,7 +927,7 @@ async def _download_batch(
                 continue
             # Move para arquivo plano no volume (rename barato, mesmo FS) e
             # libera o staging logo em seguida.
-            _fd, _tmp = tempfile.mkstemp(dir=volume, prefix="_rclone_tmp_")
+            _fd, _tmp = tempfile.mkstemp(dir=write_dir, prefix="_rclone_tmp_")
             os.close(_fd)
             tmp_path = Path(_tmp)
             shutil.move(str(staged), str(tmp_path))
@@ -895,7 +938,7 @@ async def _download_batch(
                 errors.append(f"{entry.path}: {e}")
                 log.error(f"[rclone-runner] Erro ao ler {entry.path}: {e}")
                 continue
-            await queue.put(("file", entry, tmp_path, sha256, size, volume))
+            await queue.put(("file", entry, tmp_path, sha256, size, volume, ssd))
     finally:
         ff_path.unlink(missing_ok=True)
         shutil.rmtree(staging, ignore_errors=True)
@@ -991,12 +1034,12 @@ async def _consumer(
                 log.error(f"[rclone-runner] Erro ao registrar skip {entry.path}: {e}")
             continue
 
-        _, entry, tmp_path, sha256, size, volume = item
+        _, entry, tmp_path, sha256, size, volume, ssd = item
         tmp_path = Path(tmp_path)
         try:
             await asyncio.to_thread(
                 _process_file_sync,
-                version_id, entry, tmp_path, sha256, size, volume, enc_key,
+                version_id, entry, tmp_path, sha256, size, volume, enc_key, ssd,
             )
             processed += 1
             bytes_dl  += size
@@ -1487,13 +1530,13 @@ async def _run_walk_strategy(job: RcloneBackupJob, db) -> None:
                         errors.append(f"{entry.path}: {e}")
                         log.error(f"[rclone-runner] Erro ao registrar skip {entry.path}: {e}")
                 else:
-                    _, entry, tmp_path, sha256, size, volume = item
+                    _, entry, tmp_path, sha256, size, volume, ssd = item
                     tmp_path = Path(tmp_path)
                     rel_dir = _parent_dir(entry.path)
                     try:
                         await asyncio.to_thread(
                             _process_file_sync,
-                            version_id, entry, tmp_path, sha256, size, volume, enc_key,
+                            version_id, entry, tmp_path, sha256, size, volume, enc_key, ssd,
                         )
                         downloaded_total += 1
                         bytes_total      += size

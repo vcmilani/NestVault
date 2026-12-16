@@ -1,4 +1,4 @@
-# 🗄️ NestVault  `v10.5.2`
+# 🗄️ NestVault  `v10.6.0`
 
 Sistema de backup com **versionamento**, **deduplicação de conteúdo** e **backup por usuário** — cada conta só cria, lista e restaura seus próprios backups.
 
@@ -372,6 +372,7 @@ Os parâmetros marcados com **↻** só passam a valer depois de reiniciar o ser
 | `dirs` | lista | `["./storage"]` | ↻ | Volumes em ordem de prioridade. Um único diretório também é válido |
 | `replication_factor` | int | `1` | | `1` = sem replicação; `2` = espelha em 2 volumes; `0` = todos os volumes saudáveis |
 | `fallback_threshold_gb` | float | `10.0` | | Piso de espaço livre por disco antes de passar para o próximo da lista |
+| `require_mount` | bool | `false` | ↻ | Trata como fora do ar o volume que está no mesmo sistema de arquivos de `/` ou do SSD cache, como um disco LUKS ainda travado depois de uma queda de energia, e nunca cria o diretório dele. Ligue quando cada volume é um disco montado |
 | `trash_retention_days` | int | `14` | | Quantos dias as exclusões de usuários comuns ficam na [lixeira](#lixeira) antes de a limpeza noturna apagá-las (1–365) |
 | `max_upload_gb` | int | `0` | | Teto por upload: um arquivo maior é recusado (`413`) antes de ocupar disco. `0` = sem teto global; o espaço livre do volume e a cota do usuário continuam valendo |
 | `encryption_enabled` | bool | `false` | ↻ | Criptografia AES-256-GCM em repouso. Omitir se o disco já é criptografado (LUKS, ZFS, FileVault) |
@@ -398,6 +399,8 @@ python3 -c 'import os,base64; print(base64.b64encode(os.urandom(32)).decode())'
 | `max_gb` | float | `20.0` | | Limite de uso do SSD pela fila pendente (GB) |
 
 Quando habilitado, uploads são escritos no SSD e o servidor responde ao cliente imediatamente; a movimentação para o HDD ocorre em background. Se o SSD atingir o limite ou tiver menos de 2 GB livres, o upload recai silenciosamente para o HDD. Moves pendentes sobrevivem a reinicializações (persistidos em `ssd_cache_pending_moves` no banco).
+
+Os jobs **rclone** usam o cache do mesmo jeito *(v10.6)*. Se nenhum HDD estiver disponível (por exemplo, discos LUKS travados depois de uma queda de energia, detectados com `storage.require_mount`), o rclone ignora `max_gb` e grava no SSD até sobrar só `storage.fallback_threshold_gb` livre. Passando disso, o lote falha e a versão fica `incomplete`, para ser retomada depois. Enquanto os discos estão fora, a fila SSD → HDD espera sem gastar tentativas. Quando um disco volta (o monitor de volumes confere a cada 60 s), a fila é drenada sem esperar `idle_delay_minutes`.
 
 > **Não use MicroSD como `ssd_cache.dir`.** Write sequencial de cartões rápidos (~130 MB/s) é marginalmente melhor que HDD, mas sofrem throttling térmico sob carga e têm endurance muito inferior a um SSD real. O benefício é nulo e o desgaste é alto.
 

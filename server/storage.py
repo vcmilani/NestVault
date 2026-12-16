@@ -20,8 +20,10 @@ log = logging.getLogger("backup-server")
 # /settings salva — por isso as funções abaixo leem os globais, nunca cópias.
 STORAGE_VOLUMES: list[Path] = [Path(p) for p in config.get("storage.dirs")]
 STORAGE_DIR = STORAGE_VOLUMES[0]
-for _v in STORAGE_VOLUMES:
-    _v.mkdir(parents=True, exist_ok=True)
+# Com require_mount, um volume que mora no mesmo filesystem de / ou do SSD cache
+# é um disco que não subiu (LUKS travado depois de uma queda de energia): o
+# mountpoint é só um diretório vazio no rootfs. Ver _volume_mounted().
+REQUIRE_MOUNT = config.get("storage.require_mount")
 
 ENCRYPTION_ENABLED = config.get("storage.encryption_enabled")
 encryption_key: bytes | None = None  # set by main.py lifespan: storage.encryption_key = ...
@@ -49,6 +51,11 @@ SSD_CACHE_DIR: Path | None = Path(_ssd_cache_raw) if _ssd_cache_raw else None
 if SSD_CACHE_DIR:
     (SSD_CACHE_DIR / "_content").mkdir(parents=True, exist_ok=True)
 
+# Disparada quando um volume volta de degraded: a fila SSD → HDD que se acumulou
+# com os discos fora deve ser drenada já, sem esperar o idle delay do cache
+# (ver main._should_process_ssd_moves). Limpa pelo worker quando a fila esvazia.
+drain_requested = threading.Event()
+
 # -- Exceptions ---------------------------------------------------------------
 
 class StorageThresholdExceeded(Exception):
@@ -70,8 +77,35 @@ _deg_lock = threading.Lock()
 EXCLUDED_VOLUMES: set[str] = set()
 
 
+def _volume_mounted(v: Path) -> bool:
+    """O volume está num filesystem próprio (disco montado)?
+
+    False quando ele não existe ou está no mesmo dispositivo de / ou do SSD
+    cache — a assinatura de um disco que não subiu e cujo mountpoint é só um
+    diretório do rootfs. Só é consultado com storage.require_mount ligado: num
+    install de disco único o storage mora legitimamente no rootfs."""
+    try:
+        dev = os.stat(v).st_dev
+    except OSError:
+        return False
+    try:
+        if dev == os.stat("/").st_dev:
+            return False
+    except OSError:
+        pass
+    if SSD_CACHE_DIR is not None:
+        try:
+            if dev == os.stat(SSD_CACHE_DIR).st_dev:
+                return False
+        except OSError:
+            pass
+    return True
+
+
 def safe_disk_usage(v: Path):
     try:
+        if REQUIRE_MOUNT and not _volume_mounted(v):
+            raise OSError(errno.ENODEV, f"{v} não está montado")
         result = shutil.disk_usage(v)
         with _deg_lock:
             if v in _degraded_volumes:
@@ -101,6 +135,27 @@ def drain_recovered_volumes() -> list[Path]:
         recovered = list(_recovered_volumes)
         _recovered_volumes.clear()
     return recovered
+
+
+def _init_volumes() -> None:
+    """Cria os diretórios dos volumes no boot — menos os de disco não montado.
+
+    Antes era um mkdir(parents=True) incondicional: com o disco travado, ele
+    recriava /mnt/diskX/... vazio no rootfs, o volume passava por saudável e as
+    escritas iam para o SSD do sistema — escondidas sob o mount quando o disco
+    subisse. Com require_mount, o volume entra direto em degraded e o
+    volume_health_monitor o devolve quando for montado."""
+    for v in STORAGE_VOLUMES:
+        if REQUIRE_MOUNT and not _volume_mounted(v):
+            with _deg_lock:
+                _degraded_volumes.add(v)
+            log.warning(f"[volume] {v} não está montado — fora do ar até a montagem "
+                        f"(backups rclone ficam no SSD cache enquanto isso)")
+            continue
+        v.mkdir(parents=True, exist_ok=True)
+
+
+_init_volumes()
 
 
 # Amostra por volume em volume_looks_sane(). 32 é barato (32 stat()).
@@ -534,7 +589,8 @@ def stage_content(src: Path, dest: Path, sha256: str, encrypted: bool,
         src.unlink(missing_ok=True)
 
 
-def dedup_or_repair(db, fc, tmp_path: Path, volume: Path, what: str) -> "Path | None":
+def dedup_or_repair(db, fc, tmp_path: Path, volume: Path, what: str,
+                    trust_degraded: bool = False) -> "Path | None":
     """Conteúdo recebido cujo sha256 já tem FileContent: deduplica ou repara.
 
     Dedup exige UMA cópia legível (existência + tamanho esperado; a verificação
@@ -544,6 +600,12 @@ def dedup_or_repair(db, fc, tmp_path: Path, volume: Path, what: str) -> "Path | 
     sem apagar nada: as outras cópias, inclusive as de discos fora do ar, ficam
     como estão. Grava no formato do FileContent (fc.encrypted), que vale para
     todas as cópias, e não no da config atual.
+
+    trust_degraded=True (rclone com todos os HDDs fora do ar): sem cópia legível
+    em volume saudável, nenhuma ilegível nele e alguma em volume degraded, confia
+    nela e deduplica — o disco só está travado, e reparar regravaria no SSD um
+    conteúdo que já existe. O padrão False mantém o reparo, que é o que salva o
+    conteúdo de um disco que morreu de vez.
 
     Consome `tmp_path`. Retorna o path a partir do qual criar réplicas depois do
     commit (None quando deduplicou — aí as réplicas já foram garantidas aqui).
@@ -567,6 +629,12 @@ def dedup_or_repair(db, fc, tmp_path: Path, volume: Path, what: str) -> "Path | 
             continue
         log.info(f"[dedup] {what} — sha256={sha256[:8]}… ({fc.size / 1024 / 1024:.2f} MB)")
         ensure_replicas(sha256, Path(c.stored_at), db)
+        tmp_path.unlink(missing_ok=True)
+        return None
+
+    if trust_degraded and not unreadable and any(c.volume_path in degraded for c in copies):
+        log.info(f"[dedup] {what} — sha256={sha256[:8]}… cópia(s) só em disco fora do ar — "
+                 f"deduplicado sem verificação")
         tmp_path.unlink(missing_ok=True)
         return None
 
@@ -1082,6 +1150,11 @@ def rereplicate_to_volume(v: Path) -> None:
 
         shas_on_v = {r.sha256 for r in db.query(FileContentCopy.sha256)
                      .filter(FileContentCopy.volume_path == str(v)).all()}
+        # Conteúdo que ainda está só no SSD cache fica com o worker de move:
+        # ele copia para o HDD e chama ensure_replicas. Re-replicar daqui ao
+        # mesmo tempo duplicaria a cópia e disputaria a mesma linha.
+        from database import SsdCachePendingMove
+        shas_on_v |= {r.sha256 for r in db.query(SsdCachePendingMove.sha256).all()}
         import cloud_replicas
         t = target_replicas()
         t_cloud = target_replicas(cloud=True)
@@ -1216,6 +1289,21 @@ def backfill_content_copies() -> None:
         db.close()
 
 
+def _request_ssd_drain() -> None:
+    """Um disco voltou: devolve à fila os moves estacionados e pede ao
+    _ssd_space_monitor que drene o cache sem esperar o idle delay — o que se
+    acumulou no SSD com os discos fora do ar não deve ficar lá mais que o
+    necessário."""
+    from database import SessionLocal
+    db = SessionLocal()
+    try:
+        unpark_ssd_moves(db)
+    finally:
+        db.close()
+    drain_requested.set()
+    log.info("[ssd-cache] disco de volta — drenagem do SSD cache solicitada")
+
+
 async def volume_health_monitor() -> None:
     # Corpo blindado pelo mesmo motivo do _ssd_space_monitor: uma exceção solta
     # aqui encerrava a task e volume degradado nunca mais era reavaliado.
@@ -1228,9 +1316,12 @@ async def volume_health_monitor() -> None:
                 safe_disk_usage(v)  # se voltou, entra em _recovered_volumes
             # Inclui volumes que outro caminho (stats, Atividade, /storage/info)
             # já viu de volta — antes esses saíam de degraded sem re-replicação.
-            for v in drain_recovered_volumes():
+            recovered = drain_recovered_volumes()
+            for v in recovered:
                 log.info(f"[volume] {v} recuperado — iniciando re-replicação")
                 asyncio.get_running_loop().run_in_executor(None, rereplicate_to_volume, v)
+            if recovered and SSD_CACHE_DIR:
+                await asyncio.get_running_loop().run_in_executor(None, _request_ssd_drain)
         except Exception:
             log.exception("[volume] Erro no monitor de saúde — seguindo para o próximo ciclo")
 
@@ -1244,8 +1335,13 @@ def ssd_content_path(sha256: str) -> Path:
     return dest
 
 
-def ssd_cache_write_dir(db) -> "Path | None":
-    """Returns SSD_CACHE_DIR if enabled and cache budget is not exceeded, else None."""
+def ssd_cache_write_dir(db, over_budget: bool = False) -> "Path | None":
+    """Returns SSD_CACHE_DIR if enabled and cache budget is not exceeded, else None.
+
+    over_budget=True ignora ssd_cache.max_gb (mantém o piso de espaço livre): é o
+    modo de contingência do rclone quando nenhum HDD está disponível — o teto
+    existe para o cache não crescer à toa, não para recusar backup com os
+    discos fora do ar."""
     if not SSD_CACHE_ENABLED or not SSD_CACHE_DIR:
         return None
     try:
@@ -1257,6 +1353,8 @@ def ssd_cache_write_dir(db) -> "Path | None":
             return None
     except OSError:
         return None
+    if over_budget:
+        return SSD_CACHE_DIR
     from database import SsdCachePendingMove, FileContent
     from sqlalchemy import func
     used_bytes = (
@@ -1268,6 +1366,31 @@ def ssd_cache_write_dir(db) -> "Path | None":
         log.debug(f"[ssd-cache] limite de {SSD_CACHE_MAX_GB} GB atingido — fallback para HDD")
         return None
     return SSD_CACHE_DIR
+
+
+def _move_placeholder_volume() -> Path:
+    """Destino provisório de um move SSD → HDD criado sem nenhum HDD disponível.
+    A coluna é NOT NULL; _choose_ssd_move_dest reescolhe o destino na hora de
+    mover, então o valor só precisa ser um volume declarado."""
+    return STORAGE_VOLUMES[0]
+
+
+def register_ssd_cached_content(db, sha256: str, ssd_dest: Path,
+                                hdd_volume: "Path | None") -> None:
+    """Registra um conteúdo gravado no SSD cache: a cópia no SSD e a pendência
+    de move para o HDD. hdd_volume=None quando nenhum HDD está disponível (os
+    discos estão fora do ar) — o destino é decidido quando eles voltarem.
+    Compartilhado pelo /upload e pela ingestão do rclone; não faz commit."""
+    from database import FileContentCopy, SsdCachePendingMove
+    assert SSD_CACHE_DIR is not None
+    vol = hdd_volume if hdd_volume is not None else _move_placeholder_volume()
+    db.add(FileContentCopy(sha256=sha256, stored_at=str(ssd_dest), volume_path=str(SSD_CACHE_DIR)))
+    db.add(SsdCachePendingMove(
+        sha256=sha256,
+        ssd_path=str(ssd_dest),
+        dest_volume=str(vol),
+        dest_path=str(vol / "_content" / sha256[:2] / sha256),
+    ))
 
 
 def tmp_sweep_dirs() -> list[Path]:
@@ -1374,10 +1497,16 @@ def _create_pending_move_for_ssd_copy(db, ssd_copy) -> bool:
         return False  # FileContent já aponta para um arquivo fora do SSD
     try:
         dest_volume = pick_volume()
-    except (RuntimeError, StorageThresholdExceeded):
-        log.error(f"[ssd-cache] {sha256[:8]}… nenhum volume HDD disponível para criar o move pendente")
-        return False
-    dest_path = content_path(sha256, dest_volume)
+        dest_path = content_path(sha256, dest_volume)
+    except (RuntimeError, StorageThresholdExceeded, OSError):
+        # Discos fora do ar ou cheios: cria a pendência com destino provisório
+        # (reescolhido na hora do move) em vez de desistir — senão a
+        # reconciliação reportaria o mesmo arquivo a cada ciclo durante a queda.
+        # Sem mkdir: o volume pode ser um mountpoint vazio no rootfs.
+        dest_volume = _move_placeholder_volume()
+        dest_path = dest_volume / "_content" / sha256[:2] / sha256
+        log.warning(f"[ssd-cache] {sha256[:8]}… nenhum volume HDD disponível — move pendente "
+                    f"criado com destino provisório; aguardando os discos")
     db.merge(SsdCachePendingMove(
         sha256=sha256,
         ssd_path=str(ssd_copy.stored_at),
@@ -1478,28 +1607,38 @@ def reconcile_orphaned_ssd_copies(db) -> int:
     return fixed
 
 
-def _choose_ssd_move_dest(move, size: int) -> None:
+def _choose_ssd_move_dest(move, size: int) -> bool:
     """Reavalia o destino de um move SSD → HDD no momento da cópia.
 
     O destino gravado na pendência foi escolhido no upload, quando o arquivo
     caiu no SSD — às vezes horas antes. Nesse meio tempo, centenas de arquivos
     apontavam para o mesmo disco e o enchiam (ENOSPC). Mantém o destino se ele
     ainda comporta o arquivo; senão troca pelo melhor volume que comporte. Se
-    nenhum couber, deixa como está e a tentativa segue o caminho de retry."""
+    nenhum couber, deixa como está e a tentativa segue o caminho de retry.
+
+    Devolve False quando o destino está fora do ar (degraded/em migração) e não
+    há alternativa: aí não há o que tentar — o caller pula a pendência sem
+    contar retry, senão uma queda dos discos estacionava a fila inteira até o
+    próximo reinício."""
     current = Path(move.dest_volume)
     threshold = STORAGE_FALLBACK_THRESHOLD_GB * 1024 ** 3
     usage = safe_disk_usage(current)
     if usage and usage.free - size > threshold and move.dest_volume not in EXCLUDED_VOLUMES:
-        return
+        return True
     new_vol = pick_volume_for_size(size, exclude={move.dest_volume})
     if new_vol is None:
+        if usage is None or move.dest_volume in EXCLUDED_VOLUMES:
+            log.debug(f"[ssd-cache] {move.sha256[:8]}… destino {current.name} indisponível e "
+                      f"nenhum outro volume disponível — aguardando")
+            return False
         log.warning(f"[ssd-cache] {move.sha256[:8]}… nenhum volume com espaço para "
                     f"{fmt_bytes(size)} — mantendo destino {current.name}")
-        return
+        return True
     move.dest_volume = str(new_vol)
     move.dest_path = str(content_path(move.sha256, new_vol))
     log.info(f"[ssd-cache] {move.sha256[:8]}… destino trocado {current.name} → {new_vol.name} "
-             f"({fmt_bytes(size)}; {current.name} sem espaço)")
+             f"({fmt_bytes(size)}; {current.name} sem espaço ou fora do ar)")
+    return True
 
 
 def process_ssd_pending_moves(db) -> tuple[int, list[str]]:
@@ -1523,7 +1662,9 @@ def process_ssd_pending_moves(db) -> tuple[int, list[str]]:
             db.commit()
             continue
         size = ssd_path.stat().st_size
-        _choose_ssd_move_dest(move, size)
+        if not _choose_ssd_move_dest(move, size):
+            db.commit()
+            continue
         db.commit()
         _redirected = False
         while True:
