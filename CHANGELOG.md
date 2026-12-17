@@ -4,6 +4,13 @@ Histórico de versões do NestVault. Veja o [README](README.md) para instalaçã
 
 ---
 
+**v10.6.0** — backups **rclone** passam pelo **SSD cache** e continuam rodando com os discos de backup fora do ar.
+
+- **rclone no SSD cache.** Os jobs rclone agora gravam no SSD cache como o `/upload`, com o mesmo teto (`ssd_cache.max_gb`) e o mesmo move em background para o HDD. O staging do download também fica no SSD.
+- **Discos travados depois de uma queda de energia.** A nova opção `storage.require_mount` (↻) trata como fora do ar um volume que está no mesmo sistema de arquivos de `/` ou do SSD cache, que é o caso de um disco LUKS ainda não desbloqueado. Antes, o boot fazia `mkdir` no volume e recriava `/mnt/diskX/...` vazio no rootfs. O volume parecia saudável, as escritas iam para o SSD do sistema e ficavam escondidas sob o mount quando o disco subia. Com a opção ligada, o volume entra como degraded e o diretório não é criado.
+- **Contingência.** Sem nenhum HDD disponível, o rclone ignora `ssd_cache.max_gb` e usa o SSD até `storage.fallback_threshold_gb` livre. Passando disso, o lote falha com "Discos de backup indisponíveis…" e a versão fica `incomplete`. Conteúdo que já existe em disco fora do ar é deduplicado sem reparo, em vez de ser regravado no SSD.
+- **Fila SSD → HDD espera os discos.** Um move cujo destino está fora do ar, sem alternativa, é pulado sem contar tentativa. Antes, 5 falhas estacionavam a fila até o próximo reinício. Quando um disco volta, os moves estacionados voltam para a fila e o cache é drenado sem esperar `ssd_cache.idle_delay_minutes`. A re-replicação do volume recuperado deixa de fora o que ainda está na fila do SSD, para não duplicar cópias.
+
 **v10.5.2** — jobs **rclone** ganham **pastas excluídas**.
 
 Uma pasta compartilhada no iCloud Drive respondia `HTTP 400` à listagem em todas as tentativas. Desde a v10.5.1 o resto da listagem é aproveitado, mas a versão ainda fechava `incomplete` e o job ficava PARTIAL para sempre. Agora cada job tem uma lista de pastas fora do backup (`exclude_paths` na API; na tela do job, uma por linha), relativas à pasta do job. Na listagem recursiva elas viram `--exclude "/pasta/**"`, o que faz o rclone nem entrar nelas. No walk incremental, elas nunca são listadas, inclusive quando já estavam na fila de um checkpoint. Nenhuma ação manual: a coluna nova é criada no boot.

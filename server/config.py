@@ -104,6 +104,13 @@ SCHEMA: list[Field] = [
           "Volumes de storage",
           "Diretórios de armazenamento em ordem de prioridade, separados por vírgula.",
           requires_restart=True),
+    Field("storage.require_mount", "STORAGE_REQUIRE_MOUNT", "bool", False,
+          "Exigir disco montado",
+          "Trata como fora do ar um volume que está no mesmo sistema de arquivos de / ou do "
+          "SSD cache (ex.: disco LUKS ainda travado depois de uma queda de energia) e nunca "
+          "cria o diretório dele. Enquanto os discos estão fora, os backups rclone ficam no "
+          "SSD cache e são movidos quando eles voltam.",
+          requires_restart=True),
     Field("storage.replication_factor", "REPLICATION_FACTOR", "int", 1,
           "Fator de replicação",
           "Nº de cópias de cada arquivo; 0 = todos os volumes saudáveis.",
