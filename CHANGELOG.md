@@ -4,6 +4,15 @@ Histórico de versões do NestVault. Veja o [README](README.md) para instalaçã
 
 ---
 
+**v10.6.1** — backup do banco **SQLite** comprimido, validado e gravado de forma atômica.
+
+- **Um snapshot por execução.** Antes o `sqlite3.backup()` rodava de novo para cada volume, lendo o banco N vezes. Agora o snapshot é gerado uma vez e copiado para os demais.
+- **Validação.** O snapshot passa por `PRAGMA quick_check` antes de sair para os volumes. Se falhar, nenhum volume recebe o arquivo e o job termina em erro.
+- **Comprimido e atômico.** O arquivo passa a ser `nestvault_db_*.db.gz`, escrito num `.tmp` oculto com `fsync` e `os.replace`. Uma queda de energia no meio não deixa mais um `.db` truncado que a rotação contaria como backup válido. Restos de execuções interrompidas são apagados na execução seguinte.
+- **Concorrência.** Um disparo do backup enquanto outro roda (cron das 01:00 junto com o botão da manutenção) é ignorado. Antes, duas execuções no mesmo segundo usavam o mesmo snapshot e o mesmo `.tmp` e podiam publicar um `.gz` corrompido. No SQLite, o backup também espera o `VACUUM` da limpeza noturna, e o `VACUUM` espera um backup em andamento. Antes, com um banco grande o VACUUM passava das 01:00, o backup morria com `database is locked` ao gravar o próprio job e a noite ficava sem backup, sem nenhum registro na Atividade.
+- **Snapshot autocontido.** O snapshot sai em modo rollback em vez de herdar o WAL da origem, que deixava arquivos `-wal`/`-shm` para trás no `_db_backups/`. Restaurado, o servidor volta a pôr o banco em WAL no primeiro acesso.
+- **Sem ação manual.** A rotação considera juntos os `.db` antigos e os `.db.gz` novos, então os antigos saem sozinhos conforme os novos entram. Para restaurar: `gunzip -c nestvault_db_X.db.gz > backup.db`.
+
 **v10.6.0** — backups **rclone** passam pelo **SSD cache** e continuam rodando com os discos de backup fora do ar.
 
 - **rclone no SSD cache.** Os jobs rclone agora gravam no SSD cache como o `/upload`, com o mesmo teto (`ssd_cache.max_gb`) e o mesmo move em background para o HDD. O staging do download também fica no SSD.

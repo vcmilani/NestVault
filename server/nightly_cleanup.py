@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from database import SessionLocal, BackupID, BackupVersion, FileContent, FileContentCopy, VersionFile, MaintenanceJob, SsdCachePendingMove, engine, TRASHED_STATUS, SERVER_KIND
+from database import SessionLocal, BackupID, BackupVersion, FileContent, FileContentCopy, VersionFile, MaintenanceJob, SsdCachePendingMove, engine, TRASHED_STATUS, SERVER_KIND, SQLITE_MAINTENANCE_LOCK
 from sqlalchemy import func, delete, exists
 from cache_state import invalidate_activity
 import auth
@@ -947,10 +947,13 @@ def run_nightly_cleanup() -> None:
             # rodava sem transação — commit/rollback viravam no-op, inclusive o
             # rollback de proteção de _cleanup_orphan_contents. execution_options
             # restaura o nível original ao devolver a conexão ao pool.
-            log.info("[nightly-cleanup] iniciando VACUUM")
-            _t0 = time.monotonic()
-            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-                conn.exec_driver_sql("VACUUM")
+            # Espera um backup do banco em andamento: VACUUM durante a cópia
+            # incharia o WAL até o tamanho do banco (checkpoint bloqueado).
+            with SQLITE_MAINTENANCE_LOCK:
+                log.info("[nightly-cleanup] iniciando VACUUM")
+                _t0 = time.monotonic()
+                with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                    conn.exec_driver_sql("VACUUM")
             log.info(f"[nightly-cleanup] VACUUM concluído em {time.monotonic() - _t0:.0f}s "
                      f"— espaço em disco liberado")
         except Exception as exc:

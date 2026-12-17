@@ -1,4 +1,4 @@
-# 🗄️ NestVault  `v10.6.0`
+# 🗄️ NestVault  `v10.6.1`
 
 Sistema de backup com **versionamento**, **deduplicação de conteúdo** e **backup por usuário** — cada conta só cria, lista e restaura seus próprios backups.
 
@@ -420,7 +420,7 @@ Os jobs **rclone** usam o cache do mesmo jeito *(v10.6)*. Se nenhum HDD estiver 
 | `hour` | int | `1` | | Hora de execução (0–23, horário local) |
 | `minute` | int | `0` | | Minuto de execução (0–59) |
 
-O backup exporta o banco para `_db_backups/` em **cada volume saudável** listado em `storage.dirs`. Para PostgreSQL usa `pg_dump --format=custom` (requer `pg_dump` no PATH); para SQLite usa `sqlite3.backup()` — cópia consistente sem travar leituras em andamento. Cada arquivo recebe timestamp no nome (`nestvault_db_YYYYMMDD_HHMMSS.dump|db`). Backups além do limite de retenção são removidos automaticamente.
+O backup exporta o banco para `_db_backups/` em **cada volume saudável** listado em `storage.dirs`. Para PostgreSQL usa `pg_dump --format=custom` (requer `pg_dump` no PATH); para SQLite usa `sqlite3.backup()` — cópia consistente sem travar leituras em andamento — gerando **um** snapshot por execução, validado com `PRAGMA quick_check` e gravado comprimido em cada volume (`.db.gz`, via arquivo temporário + rename atômico, para que uma queda no meio nunca deixe um backup truncado). Cada arquivo recebe timestamp no nome (`nestvault_db_YYYYMMDD_HHMMSS.dump|db.gz`). Para restaurar um backup SQLite: `gunzip -c nestvault_db_X.db.gz > backup.db`. Backups além do limite de retenção são removidos automaticamente.
 
 > **Por que isso importa?** Com 1 SSD + N HDDs, o SSD guarda o banco (mapa sha256 → caminhos físicos, versões, labels). Se o SSD falhar, os arquivos dos HDDs ficam intactos mas irrecuperáveis sem o banco. O backup automático resolve isso exportando o banco para os próprios HDDs.
 

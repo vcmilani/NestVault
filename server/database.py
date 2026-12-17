@@ -20,6 +20,7 @@ from sqlalchemy.orm import sessionmaker, relationship
 from sqlalchemy.pool import NullPool
 from datetime import datetime
 import os
+import threading
 
 import config
 
@@ -78,6 +79,12 @@ else:
         cursor.close()
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+# Serializa, dentro do processo, as operações longas no arquivo SQLite: o VACUUM
+# da limpeza noturna (write lock por minutos) e o backup do banco (transação de
+# leitura longa). Sem isso o backup das 01:00 batia no VACUUM ainda rodando e
+# morria com "database is locked" ao gravar o próprio MaintenanceJob.
+SQLITE_MAINTENANCE_LOCK = threading.Lock()
 Base = declarative_base()
 
 

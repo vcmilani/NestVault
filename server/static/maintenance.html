@@ -569,7 +569,7 @@
         </div>
         <span class="risk-badge low">Baixo risco</span>
       </div>
-      <div class="op-desc">Exporta o banco de dados (PostgreSQL ou SQLite) para o diretório <code>_db_backups/</code> em cada volume de storage saudável. Mantém os últimos <strong>7</strong> backups por volume (configurável via <code>DB_BACKUP_RETENTION</code>). Executa automaticamente todo dia às 01:00 — use este botão para acionar manualmente. Sem o backup, uma falha no SSD tornaria os arquivos dos HDDs irrecuperáveis.</div>
+      <div class="op-desc">Exporta o banco de dados (PostgreSQL ou SQLite) para o diretório <code>_db_backups/</code> em cada volume de storage saudável. No SQLite, o snapshot é validado (<code>quick_check</code>) e gravado comprimido (<code>.db.gz</code>). Mantém os últimos <strong>7</strong> backups por volume (configurável via <code>DB_BACKUP_RETENTION</code>). Executa automaticamente todo dia às 01:00 — use este botão para acionar manualmente. Sem o backup, uma falha no SSD tornaria os arquivos dos HDDs irrecuperáveis.</div>
       <div class="op-footer">
         <button class="run-btn" id="btn-dbbackup" onclick="runOp('dbbackup')">▶ Executar agora</button>
         <div class="op-result" id="result-dbbackup"></div>
