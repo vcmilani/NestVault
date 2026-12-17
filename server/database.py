@@ -85,6 +85,21 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 # leitura longa). Sem isso o backup das 01:00 batia no VACUUM ainda rodando e
 # morria com "database is locked" ao gravar o próprio MaintenanceJob.
 SQLITE_MAINTENANCE_LOCK = threading.Lock()
+
+# Tamanho dos lotes para `col.in_(lista)`. O SQLite aceita no máximo 32766
+# parâmetros por statement (SQLITE_MAX_VARIABLE_NUMBER; 999 antes da 3.32) e
+# o SQLAlchemy gera um `?` por item: lista proporcional ao acervo precisa ir em
+# lotes, ou dá "too many SQL variables". No PostgreSQL não há esse teto.
+IN_CHUNK = 500
+
+
+def chunked(seq, size: int | None = None):
+    """Fatias consecutivas de `seq` com até `size` itens (padrão: IN_CHUNK, lido
+    na chamada para que testes possam reduzi-lo)."""
+    n = size or IN_CHUNK
+    seq = list(seq)
+    for i in range(0, len(seq), n):
+        yield seq[i:i + n]
 Base = declarative_base()
 
 

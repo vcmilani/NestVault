@@ -3316,12 +3316,13 @@ def all_backup_disk_summary(db: Session = Depends(get_db)):
     if not sha_rows:
         return {row.backup_label: [] for row in latest_rows}
 
-    all_shas = list({r.sha256 for r in sha_rows})
-
+    # Subquery, não a lista de sha256 em Python: num acervo médio ela passa de
+    # 32766 itens, o teto de parâmetros do SQLite ("too many SQL variables").
+    latest_shas = select(VersionFile.sha256).where(VersionFile.version_id.in_(vid_list))
     copy_rows = (
         db.query(FileContentCopy.sha256, FileContentCopy.volume_path, FileContent.size)
         .join(FileContent, FileContent.sha256 == FileContentCopy.sha256)
-        .filter(FileContentCopy.sha256.in_(all_shas))
+        .filter(FileContentCopy.sha256.in_(latest_shas))
         .all()
     )
     sha_copies: dict[str, list] = defaultdict(list)

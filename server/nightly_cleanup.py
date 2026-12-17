@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from database import SessionLocal, BackupID, BackupVersion, FileContent, FileContentCopy, VersionFile, MaintenanceJob, SsdCachePendingMove, engine, TRASHED_STATUS, SERVER_KIND, SQLITE_MAINTENANCE_LOCK
+from database import SessionLocal, BackupID, BackupVersion, FileContent, FileContentCopy, VersionFile, MaintenanceJob, SsdCachePendingMove, engine, TRASHED_STATUS, SERVER_KIND, SQLITE_MAINTENANCE_LOCK, chunked
 from sqlalchemy import func, delete, exists
 from cache_state import invalidate_activity
 import auth
@@ -148,12 +148,15 @@ def _cleanup_orphan_contents(
     size_by_sha   = {fc.sha256: fc.size      for fc in candidates}
     stored_by_sha = {fc.sha256: fc.stored_at for fc in candidates}
     copies_by_sha: dict[str, list[dict]] = {}
-    for c in db.query(FileContentCopy).filter(FileContentCopy.sha256.in_(orphan_shas)).all():
-        copies_by_sha.setdefault(c.sha256, []).append({"id": c.id, "stored_at": c.stored_at})
     # SsdCachePendingMove é FK child de FileContent — deve ser deletado antes do parent.
     ssd_moves_by_sha: dict[str, str] = {}
-    for m in db.query(SsdCachePendingMove).filter(SsdCachePendingMove.sha256.in_(orphan_shas)).all():
-        ssd_moves_by_sha[m.sha256] = m.ssd_path
+    # Em lotes: a limpeza noturna roda sem limit, e a lista de órfãos passa do
+    # teto de parâmetros do SQLite depois de uma remoção grande.
+    for chunk in chunked(orphan_shas):
+        for c in db.query(FileContentCopy).filter(FileContentCopy.sha256.in_(chunk)).all():
+            copies_by_sha.setdefault(c.sha256, []).append({"id": c.id, "stored_at": c.stored_at})
+        for m in db.query(SsdCachePendingMove).filter(SsdCachePendingMove.sha256.in_(chunk)).all():
+            ssd_moves_by_sha[m.sha256] = m.ssd_path
 
     # Encerra a transação de leitura: próximas operações enxergam o estado mais recente do DB,
     # inclusive VersionFiles commitados por uploads concorrentes desde o snapshot acima.
