@@ -20,6 +20,11 @@ for _legacy in ("STORAGE_DIRS", "STORAGE_DIR", "REPLICATION_FACTOR",
                 "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "ANTHROPIC_API_KEY",
                 "OLLAMA_URL", "OLLAMA_MODEL", "RCLONE_CONFIG"):
     os.environ.pop(_legacy, None)
+# ...e o banco "padrão" (database.path) vira um arquivo descartável. O engine de
+# database.py nasce no import apontando para ./backup.db; uma thread de fundo que
+# sobreviva ao teste (depois que o monkeypatch devolveu o SessionLocal original)
+# abria o banco de desenvolvimento do repositório e deixava -wal/-shm na raiz.
+os.environ["DB_PATH"] = str(Path(_CONFIG_TMPDIR) / "stray.db")
 
 import pytest
 from fastapi.testclient import TestClient
