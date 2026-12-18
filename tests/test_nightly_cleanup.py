@@ -759,3 +759,59 @@ def test_quarantine_endpoints_list_and_purge(client, monkeypatch):
         db.close()
 
     assert client.get("/maintenance/quarantine").json()["total"] == 0
+
+
+# -- VACUUM semanal -------------------------------------------------------------
+
+def test_vacuum_due_segue_o_dia_configurado(monkeypatch):
+    import config
+    import nightly_cleanup as nc
+    real_get = config.get
+    monkeypatch.setattr(config, "get",
+                        lambda k: 6 if k == "database.vacuum_weekday" else real_get(k))
+    assert nc._vacuum_due(datetime(2026, 12, 20, 0, 0))       # domingo
+    assert not nc._vacuum_due(datetime(2026, 12, 18, 0, 0))   # sexta
+    monkeypatch.setattr(config, "get",
+                        lambda k: 4 if k == "database.vacuum_weekday" else real_get(k))
+    assert nc._vacuum_due(datetime(2026, 12, 18, 0, 0))
+
+
+def _vacuum_statements(client, monkeypatch, due):
+    """Roda a limpeza noturna e devolve os VACUUM emitidos ao banco."""
+    import main as m
+    import nightly_cleanup as nc
+    from sqlalchemy import event
+
+    engine = m.SessionLocal.kw["bind"]
+    monkeypatch.setattr(nc, "SessionLocal", m.SessionLocal)
+    monkeypatch.setattr(nc, "engine", engine)
+    monkeypatch.setattr(nc, "_vacuum_due", lambda now: due)
+    seen = []
+
+    def spy(conn, cursor, statement, *a):
+        if statement.strip().upper().startswith("VACUUM"):
+            seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", spy)
+    try:
+        run_nightly_cleanup()
+    finally:
+        event.remove(engine, "before_cursor_execute", spy)
+    return seen
+
+
+def test_vacuum_roda_no_dia_semanal(client, monkeypatch):
+    assert len(_vacuum_statements(client, monkeypatch, due=True)) == 1
+
+
+def test_vacuum_nao_roda_nos_outros_dias(client, monkeypatch):
+    import main as m
+    from database import MaintenanceJob
+    assert _vacuum_statements(client, monkeypatch, due=False) == []
+    db = m.SessionLocal()
+    try:
+        job = db.query(MaintenanceJob).filter(MaintenanceJob.job_type == "nightly-cleanup").one()
+        assert job.status == "done"
+        assert "VACUUM" not in (job.summary or "")
+    finally:
+        db.close()

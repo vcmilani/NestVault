@@ -410,6 +410,7 @@ Os jobs **rclone** usam o cache do mesmo jeito *(v10.6)*. Se nenhum HDD estiver 
 |---|---|---|:-:|---|
 | `url` | str 🔒 | `""` | ↻ | DSN do PostgreSQL (`postgresql://user:pass@host/db`). Vazio = SQLite |
 | `path` | str | `"./backup.db"` | ↻ | Arquivo do SQLite, usado quando `url` está vazio |
+| `vacuum_weekday` | int | `6` | | Só SQLite: dia da semana em que a limpeza noturna termina com `VACUUM` (0 = segunda … 6 = domingo). O `VACUUM` trava as escritas enquanto compacta o arquivo |
 
 **`db_backup`** — backup automático do próprio banco
 

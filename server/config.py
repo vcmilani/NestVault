@@ -189,6 +189,12 @@ SCHEMA: list[Field] = [
           "Só PostgreSQL. Tempo que um request espera por uma conexão livre antes de "
           "falhar com 500.",
           requires_restart=True, min=1),
+    Field("database.vacuum_weekday", None, "int", 6,
+          "Dia do VACUUM semanal",
+          "Só SQLite. Dia da semana em que a limpeza noturna (00:00) termina com VACUUM: "
+          "0 = segunda … 6 = domingo. O VACUUM trava as escritas no banco enquanto "
+          "compacta o arquivo, por isso roda só uma vez por semana.",
+          min=0, max=6),
 
     # -- db_backup --
     Field("db_backup.enabled", "DB_BACKUP_ENABLED", "bool", True,

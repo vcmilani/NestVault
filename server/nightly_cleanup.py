@@ -13,6 +13,7 @@ from database import SessionLocal, BackupID, BackupVersion, FileContent, FileCon
 from sqlalchemy import func, delete, exists
 from cache_state import invalidate_activity
 import auth
+import config
 
 log = logging.getLogger("backup-server")
 
@@ -593,8 +594,21 @@ def _version_keys(versions, ids: list[int], shown: int = 5) -> str:
     return ", ".join(keys[:shown]) + (f" … (+{rest})" if rest > 0 else "")
 
 
+_WEEKDAYS = ("segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo")
+
+
+def _vacuum_due(now: datetime) -> bool:
+    """VACUUM é semanal: trava todas as escritas do SQLite enquanto reescreve o
+    arquivo (minutos num banco grande), e quem tentasse gravar nesse meio-tempo
+    — upload, rclone, resumo por versão — morria com "database is locked" após o
+    busy_timeout de 60s. O espaço que ele devolve numa noite comum é pequeno: as
+    páginas livres são reaproveitadas pelas próprias escritas até o próximo."""
+    return now.weekday() == config.get("database.vacuum_weekday")
+
+
 def run_nightly_cleanup() -> None:
     """Executa a limpeza noturna de versões conforme política de retenção."""
+    vacuum_now = engine.dialect.name == "sqlite" and _vacuum_due(datetime.now())
     db = SessionLocal()
     mj = MaintenanceJob(
         job_type="nightly-cleanup",
@@ -915,7 +929,7 @@ def run_nightly_cleanup() -> None:
         mj = db.get(MaintenanceJob, mj_id)
         if mj:
             mj.summary = ("Compactando o banco de dados (VACUUM)..."
-                          if engine.dialect.name == "sqlite" else summary)
+                          if vacuum_now else summary)
             db.commit()
         invalidate_activity()
 
@@ -941,6 +955,9 @@ def run_nightly_cleanup() -> None:
     # marca páginas como livres na freelist, sem encolher o arquivo.
     if engine.dialect.name != "sqlite":
         log.info("[nightly-cleanup] Backend não-SQLite — VACUUM ignorado")
+    elif not vacuum_now:
+        log.info("[nightly-cleanup] VACUUM é semanal — próximo na "
+                 f"{_WEEKDAYS[config.get('database.vacuum_weekday')]}")
     else:
         try:
             # AUTOCOMMIT pela API do SQLAlchemy, não mutando o driver: a versão
