@@ -27,6 +27,11 @@ DB_BACKUP_HOUR      = config.get("db_backup.hour")
 DB_BACKUP_MINUTE    = config.get("db_backup.minute")
 
 _BACKUP_SUBDIR = "_db_backups"
+# Onde o backup é gerado antes de ir para os HDDs: o disco do SISTEMA, na pasta
+# do próprio servidor — não ao lado do banco, que pode morar num HD
+# (database.path=/mnt/hd-externo/backup.db). Também guarda o backup quando
+# nenhum HDD está disponível.
+SYSTEM_BACKUP_DIR = Path(__file__).resolve().parent / _BACKUP_SUBDIR
 # Restos de uma execução interrompida (queda de energia, kill) mais velhos que
 # isto são apagados no início da próxima. Ocultos: o glob da rotação não os vê.
 _STALE_TMP_SECONDS = 3600
@@ -137,7 +142,7 @@ def _write_gz_atomic(src: Path, dest: Path) -> int:
 
 
 def _copy_atomic(src: Path, dest: Path) -> int:
-    """Copia o backup pronto do disco principal para um volume, atomicamente."""
+    """Copia o backup pronto do disco do sistema para um volume, atomicamente."""
     def produce(tmp: Path) -> None:
         with open(src, "rb") as fin, open(tmp, "wb") as fout:
             shutil.copyfileobj(fin, fout, 1024 * 1024)
@@ -145,8 +150,8 @@ def _copy_atomic(src: Path, dest: Path) -> int:
 
 
 def _local_backup_dir() -> Path:
-    """_db_backups/ no disco principal: ao lado do arquivo do banco (o SSD)."""
-    return Path(DB_PATH).resolve().parent / _BACKUP_SUBDIR
+    """_db_backups/ no disco do sistema (ver SYSTEM_BACKUP_DIR)."""
+    return Path(SYSTEM_BACKUP_DIR).resolve()
 
 
 def _unlink_quiet(path: Path) -> bool:
@@ -255,11 +260,12 @@ def _run_db_backup_session() -> dict:
 
 
 def _run_db_backup(db) -> dict:
-    """Gera o backup UMA vez no disco principal e copia o arquivo pronto para os HDDs.
+    """Gera o backup UMA vez no disco do sistema e copia o arquivo pronto para os HDDs.
 
-    1. staging: `_db_backups/` ao lado do banco (o SSD). Sem espaço lá, o primeiro
-       HDD que couber. No SSD o snapshot sai mais rápido — a transação de leitura
-       dura menos, e o WAL cresce menos durante a cópia — e o gzip roda uma vez só.
+    1. staging: `_db_backups/` no disco do sistema (pasta do servidor), mesmo
+       com o banco num HD. Sem espaço lá, o primeiro HDD que couber. No SSD do
+       sistema o snapshot sai mais rápido — a transação de leitura dura menos, e o
+       WAL cresce menos durante a cópia — e o gzip roda uma vez só.
     2. SQLite: snapshot → quick_check → .db.gz; PostgreSQL: pg_dump → .dump.
     3. cada HDD saudável recebe uma cópia atômica do arquivo pronto, e é rotacionado.
     4. no SSD o arquivo é apagado se algum HDD o recebeu (e, com ele, os backups
@@ -299,8 +305,8 @@ def _run_db_backup(db) -> dict:
 
     vol_dirs  = [v / _BACKUP_SUBDIR for v in healthy_volumes()]
     local_dir = _local_backup_dir()
-    # Banco guardado dentro de um volume: o "disco principal" é um HDD, e o
-    # arquivo lá é um backup daquele volume como outro qualquer.
+    # Pasta do servidor dentro de um volume (instalação num HD): o arquivo lá é
+    # um backup daquele volume como outro qualquer, não um staging a apagar.
     vol_resolved   = {d.resolve() for d in vol_dirs}
     local_is_volume = local_dir in vol_resolved
     db_size = _estimate_db_size()
@@ -397,7 +403,7 @@ def _run_db_backup(db) -> dict:
             if removed:
                 log.info(f"[db-backup] {removed} backup(s) antigo(s) removido(s) de {d}")
 
-        # ── 4. o que fica no disco principal ────────────────────────────────
+        # ── 4. o que fica no disco do sistema ────────────────────────────────
         if staging == local_dir and not local_is_volume:
             if saved:
                 # Movido: sai o de agora e os que tinham ficado no SSD com os
@@ -408,7 +414,7 @@ def _run_db_backup(db) -> dict:
                 kept_local = staged
                 total_removed += _rotate(local_dir, pattern, DB_BACKUP_RETENTION)
                 log.warning(f"[db-backup] Nenhum disco de backup disponível — "
-                            f"backup mantido no disco principal: {staged}")
+                            f"backup mantido no disco do sistema: {staged}")
 
     size_note = (f"{_fmt_bytes(raw_size)} → {_fmt_bytes(art_size)} (gz)"
                  if not is_postgres and raw_size else None)
@@ -416,7 +422,7 @@ def _run_db_backup(db) -> dict:
         if saved:
             parts = [f"{len(saved)} volume(s) — tipo: {db_type}"]
         else:
-            parts = [f"⚠ nenhum disco de backup disponível — mantido no disco principal "
+            parts = [f"⚠ nenhum disco de backup disponível — mantido no disco do sistema "
                      f"({local_dir}) — tipo: {db_type}"]
         if size_note:
             parts.append(size_note)

@@ -42,6 +42,9 @@ def env(tmp_path, monkeypatch):
     for v in vols:
         v.mkdir()
 
+    # Disco do sistema (staging): fora do diretório do banco e dos HDDs.
+    monkeypatch.setattr(db_backup, "SYSTEM_BACKUP_DIR", tmp_path / "system" / "_db_backups")
+    (tmp_path / "system").mkdir()
     monkeypatch.setattr(db_backup, "DATABASE_URL", "")
     monkeypatch.setattr(db_backup, "DB_PATH", src)
     monkeypatch.setattr(db_backup, "SessionLocal", Session)
@@ -288,13 +291,10 @@ def test_escrita_concorrente_durante_o_backup(env, monkeypatch, tmp_path):
 
 
 def test_caminho_com_caracteres_especiais(env, tmp_path, monkeypatch):
-    """O snapshot (e o quick_check, que abre por URI) fica ao lado do banco."""
-    src, _, _ = env
-    main_disk = tmp_path / "ssd #1?%"
-    main_disk.mkdir()
-    moved = main_disk / "live.db"
-    src.rename(moved)
-    monkeypatch.setattr(db_backup, "DB_PATH", moved)
+    """O snapshot (e o quick_check, que abre por URI) fica no disco do sistema."""
+    system = tmp_path / "ssd #1?%"
+    system.mkdir()
+    monkeypatch.setattr(db_backup, "SYSTEM_BACKUP_DIR", system / "_db_backups")
     weird = tmp_path / "hdd #1?%"
     weird.mkdir()
     monkeypatch.setattr(db_backup, "healthy_volumes", lambda: [weird])
@@ -303,7 +303,7 @@ def test_caminho_com_caracteres_especiais(env, tmp_path, monkeypatch):
     assert _listing(weird)[0].endswith(".db.gz")
 
 
-# ── Gerado no disco principal, copiado para os HDDs ─────────────────────────
+# ── Gerado no disco do sistema, copiado para os HDDs ─────────────────────────
 
 def test_gerado_uma_vez_no_disco_principal_e_movido(env, tmp_path, monkeypatch):
     src, vols, _ = env
@@ -315,8 +315,8 @@ def test_gerado_uma_vez_no_disco_principal_e_movido(env, tmp_path, monkeypatch):
 
     res = db_backup.run_db_backup()
 
-    local = src.parent / "_db_backups"
-    assert snaps[0].parent == local          # snapshot ao lado do banco
+    local = db_backup.SYSTEM_BACKUP_DIR
+    assert snaps[0].parent == local          # snapshot no disco do sistema
     assert [p.parent for p in gz_calls] == [local]  # gzip uma vez só, no SSD
     assert sorted(p.parent for p in copy_calls) == sorted(v / "_db_backups" for v in vols)
     assert res["kept_local"] is False and len(res["files"]) == 2
@@ -325,7 +325,7 @@ def test_gerado_uma_vez_no_disco_principal_e_movido(env, tmp_path, monkeypatch):
 
 def test_sem_hdd_fica_no_disco_principal_e_sai_quando_voltam(env, monkeypatch):
     src, vols, Session = env
-    local = src.parent / "_db_backups"
+    local = db_backup.SYSTEM_BACKUP_DIR
     monkeypatch.setattr(db_backup, "healthy_volumes", lambda: [])
 
     res = db_backup.run_db_backup()
@@ -350,7 +350,7 @@ def test_sem_hdd_fica_no_disco_principal_e_sai_quando_voltam(env, monkeypatch):
 
 def test_sem_hdd_rotaciona_no_disco_principal(env, monkeypatch):
     src, _, _ = env
-    local = src.parent / "_db_backups"
+    local = db_backup.SYSTEM_BACKUP_DIR
     local.mkdir()
     for d in ("20250101", "20250102", "20250103"):
         (local / f"nestvault_db_{d}_010000.db.gz").write_bytes(b"x")
@@ -365,7 +365,7 @@ def test_sem_hdd_rotaciona_no_disco_principal(env, monkeypatch):
 
 def test_disco_principal_sem_espaco_usa_o_primeiro_hdd(env, monkeypatch):
     src, vols, _ = env
-    local = src.parent / "_db_backups"
+    local = db_backup.SYSTEM_BACKUP_DIR
     monkeypatch.setattr(
         db_backup.shutil, "disk_usage",
         lambda p: _DU(10 ** 12, 10 ** 12, 0) if str(p) == str(local) else _DU(10 ** 12, 0, 10 ** 12),
@@ -396,11 +396,32 @@ def test_postgres_tambem_gera_uma_vez_e_copia(env, monkeypatch):
     monkeypatch.setattr(db_backup, "_backup_postgres", fake_pg_dump)
     res = db_backup.run_db_backup()
 
-    assert len(dumps) == 1 and dumps[0].parent == src.parent / "_db_backups"
+    assert len(dumps) == 1 and dumps[0].parent == db_backup.SYSTEM_BACKUP_DIR
     assert res["db_type"] == "postgresql" and len(res["files"]) == 2
     for vol in vols:
         names = _listing(vol)
         assert len(names) == 1 and names[0].endswith(".dump")
         assert (vol / "_db_backups" / names[0]).read_bytes() == b"PGDMP fake"
-    assert list((src.parent / "_db_backups").iterdir()) == []
+    assert list((db_backup.SYSTEM_BACKUP_DIR).iterdir()) == []
     assert _job(Session).status == "done"
+
+
+def test_banco_num_hd_gera_no_disco_do_sistema(env, tmp_path, monkeypatch):
+    """database.path num HD (ex.: /mnt/hd-externo/backup.db): o backup é gerado
+    primeiro no disco do sistema, não ao lado do banco, e só depois vai aos HDDs."""
+    src, vols, _ = env
+    hd = tmp_path / "hd-externo"
+    hd.mkdir()
+    on_hd = hd / "backup.db"
+    src.rename(on_hd)
+    monkeypatch.setattr(db_backup, "DB_PATH", on_hd)
+    snaps = []
+    orig = db_backup._backup_sqlite
+    monkeypatch.setattr(db_backup, "_backup_sqlite", lambda d: (snaps.append(d), orig(d))[1])
+
+    res = db_backup.run_db_backup()
+
+    assert snaps[0].parent == db_backup.SYSTEM_BACKUP_DIR
+    assert not (hd / "_db_backups").exists()
+    assert len(res["files"]) == 2
+    assert list(db_backup.SYSTEM_BACKUP_DIR.iterdir()) == []
