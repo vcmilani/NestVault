@@ -25,6 +25,7 @@ import time
 from typing import Callable, Iterable, Optional
 
 from sqlalchemy import and_, case, func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, aliased
 
 import version_diff
@@ -141,6 +142,18 @@ def summarize(db: Session, vid: int, prev_map: dict) -> bool:
     return n == 1
 
 
+def _is_locked(exc: BaseException) -> bool:
+    """SQLite ocupado por outra escrita longa (VACUUM, remoção grande): o UPDATE
+    esperou o busy_timeout inteiro (60s) e desistiu. É temporário — a versão
+    continua pendente e é refeita na próxima rodada —, não um bug."""
+    return isinstance(exc, OperationalError) and "is locked" in str(exc.orig or exc)
+
+
+def _warn_locked(vid: int, left: int) -> None:
+    log.warning(f"[version-summary] banco ocupado (database is locked) ao resumir a versão {vid}"
+                f" — rodada encerrada, {left} pendente(s) ficam para a próxima")
+
+
 def summarize_pending(db: Session, limit: Optional[int] = None,
                       should_continue: Callable[[], bool] = lambda: True) -> tuple[int, int]:
     """Resume as pendentes (até `limit`). Devolve (resumidas, ainda pendentes)."""
@@ -154,8 +167,13 @@ def summarize_pending(db: Session, limit: Optional[int] = None,
         try:
             if summarize(db, vid, prev_map):
                 done += 1
-        except Exception:
+        except Exception as exc:
             db.rollback()
+            if _is_locked(exc):
+                # Encerra a rodada: cada versão seguinte esperaria mais 60s pelo
+                # mesmo lock, prendendo o thread por dezenas de minutos.
+                _warn_locked(vid, len(ids) - done)
+                break
             log.exception(f"[version-summary] falha ao resumir a versão {vid}")
     return done, len(ids) - done
 
@@ -171,8 +189,13 @@ class VersionTotals:
             for vid in pending:
                 try:
                     summarize(db, vid, prev_map)
-                except Exception:
+                except Exception as exc:
                     db.rollback()
+                    if _is_locked(exc):
+                        # Request das stats: não segura a página 60s por versão. As
+                        # que faltarem entram como pendentes e o thread as refaz.
+                        _warn_locked(vid, len(pending))
+                        break
                     log.exception(f"[version-summary] falha ao resumir a versão {vid}")
             pending = pending_ids(db, prev_map)
         self.pending = set(pending)
