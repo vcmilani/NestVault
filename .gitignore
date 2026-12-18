@@ -3,6 +3,7 @@ storage/
 *.db
 *.sqlite
 *.sqlite3
+_db_backups/
 
 # Virtual environment
 .venv/

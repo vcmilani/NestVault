@@ -288,9 +288,119 @@ def test_escrita_concorrente_durante_o_backup(env, monkeypatch, tmp_path):
 
 
 def test_caminho_com_caracteres_especiais(env, tmp_path, monkeypatch):
+    """O snapshot (e o quick_check, que abre por URI) fica ao lado do banco."""
+    src, _, _ = env
+    main_disk = tmp_path / "ssd #1?%"
+    main_disk.mkdir()
+    moved = main_disk / "live.db"
+    src.rename(moved)
+    monkeypatch.setattr(db_backup, "DB_PATH", moved)
     weird = tmp_path / "hdd #1?%"
     weird.mkdir()
     monkeypatch.setattr(db_backup, "healthy_volumes", lambda: [weird])
     res = db_backup.run_db_backup()
     assert len(res["files"]) == 1
     assert _listing(weird)[0].endswith(".db.gz")
+
+
+# ── Gerado no disco principal, copiado para os HDDs ─────────────────────────
+
+def test_gerado_uma_vez_no_disco_principal_e_movido(env, tmp_path, monkeypatch):
+    src, vols, _ = env
+    gz_calls, copy_calls, snaps = [], [], []
+    orig_gz, orig_copy, orig_bk = db_backup._write_gz_atomic, db_backup._copy_atomic, db_backup._backup_sqlite
+    monkeypatch.setattr(db_backup, "_write_gz_atomic", lambda a, b: (gz_calls.append(b), orig_gz(a, b))[1])
+    monkeypatch.setattr(db_backup, "_copy_atomic", lambda a, b: (copy_calls.append(b), orig_copy(a, b))[1])
+    monkeypatch.setattr(db_backup, "_backup_sqlite", lambda d: (snaps.append(d), orig_bk(d))[1])
+
+    res = db_backup.run_db_backup()
+
+    local = src.parent / "_db_backups"
+    assert snaps[0].parent == local          # snapshot ao lado do banco
+    assert [p.parent for p in gz_calls] == [local]  # gzip uma vez só, no SSD
+    assert sorted(p.parent for p in copy_calls) == sorted(v / "_db_backups" for v in vols)
+    assert res["kept_local"] is False and len(res["files"]) == 2
+    assert list(local.iterdir()) == []       # movido: nada fica no SSD
+
+
+def test_sem_hdd_fica_no_disco_principal_e_sai_quando_voltam(env, monkeypatch):
+    src, vols, Session = env
+    local = src.parent / "_db_backups"
+    monkeypatch.setattr(db_backup, "healthy_volumes", lambda: [])
+
+    res = db_backup.run_db_backup()
+
+    assert res["kept_local"] is True
+    kept = [p.name for p in local.iterdir()]
+    assert len(kept) == 1 and kept[0].endswith(".db.gz")
+    assert res["files"] == [str(local / kept[0])]
+    job = _job(Session)
+    assert job.status == "done"
+    assert "nenhum disco de backup disponível" in job.summary
+
+    # Os discos voltam: a próxima execução grava neles e limpa o SSD.
+    monkeypatch.setattr(db_backup, "healthy_volumes", lambda: list(vols))
+    time.sleep(1.1)  # timestamp do nome com resolução de segundo
+    res = db_backup.run_db_backup()
+    assert res["kept_local"] is False and len(res["files"]) == 2
+    assert list(local.iterdir()) == []
+    for vol in vols:
+        assert len(_listing(vol)) == 1
+
+
+def test_sem_hdd_rotaciona_no_disco_principal(env, monkeypatch):
+    src, _, _ = env
+    local = src.parent / "_db_backups"
+    local.mkdir()
+    for d in ("20250101", "20250102", "20250103"):
+        (local / f"nestvault_db_{d}_010000.db.gz").write_bytes(b"x")
+    monkeypatch.setattr(db_backup, "healthy_volumes", lambda: [])
+    monkeypatch.setattr(db_backup, "DB_BACKUP_RETENTION", 2)
+
+    db_backup.run_db_backup()
+
+    names = sorted(p.name for p in local.iterdir())
+    assert len(names) == 2 and names[0] == "nestvault_db_20250103_010000.db.gz"
+
+
+def test_disco_principal_sem_espaco_usa_o_primeiro_hdd(env, monkeypatch):
+    src, vols, _ = env
+    local = src.parent / "_db_backups"
+    monkeypatch.setattr(
+        db_backup.shutil, "disk_usage",
+        lambda p: _DU(10 ** 12, 10 ** 12, 0) if str(p) == str(local) else _DU(10 ** 12, 0, 10 ** 12),
+    )
+    snaps = []
+    orig = db_backup._backup_sqlite
+    monkeypatch.setattr(db_backup, "_backup_sqlite", lambda d: (snaps.append(d), orig(d))[1])
+
+    res = db_backup.run_db_backup()
+
+    assert snaps[0].parent == vols[0] / "_db_backups"
+    assert len(res["files"]) == 2
+    for vol in vols:
+        assert len(_listing(vol)) == 1
+    assert list(local.iterdir()) == []
+
+
+def test_postgres_tambem_gera_uma_vez_e_copia(env, monkeypatch):
+    src, vols, Session = env
+    monkeypatch.setattr(db_backup, "DATABASE_URL", "postgresql://u@h/db")
+    monkeypatch.setattr(db_backup, "_estimate_db_size", lambda: 1000)
+    dumps = []
+
+    def fake_pg_dump(dest):
+        dumps.append(dest)
+        dest.write_bytes(b"PGDMP fake")
+
+    monkeypatch.setattr(db_backup, "_backup_postgres", fake_pg_dump)
+    res = db_backup.run_db_backup()
+
+    assert len(dumps) == 1 and dumps[0].parent == src.parent / "_db_backups"
+    assert res["db_type"] == "postgresql" and len(res["files"]) == 2
+    for vol in vols:
+        names = _listing(vol)
+        assert len(names) == 1 and names[0].endswith(".dump")
+        assert (vol / "_db_backups" / names[0]).read_bytes() == b"PGDMP fake"
+    assert list((src.parent / "_db_backups").iterdir()) == []
+    assert _job(Session).status == "done"

@@ -90,20 +90,31 @@ def _quick_check(path: Path) -> None:
         raise RuntimeError(f"snapshot do SQLite falhou no quick_check: {result}")
 
 
-def _write_gz_atomic(src: Path, dest: Path) -> int:
-    """Comprime src em dest via arquivo .tmp oculto + fsync + os.replace.
+def _fsync_path(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass  # fsync de diretório não é suportado em todo FS; o rename já ocorreu
+
+
+def _atomic_write(dest: Path, produce) -> int:
+    """Gera dest via `produce(tmp)` num .tmp oculto ao lado dele + fsync + os.replace.
 
     Uma queda no meio deixa só o .tmp (que a rotação ignora e a próxima execução
-    apaga), nunca um nestvault_db_*.db.gz truncado contado como backup válido.
+    apaga), nunca um nestvault_db_* truncado contado como backup válido.
     Retorna o tamanho final em bytes."""
     tmp = dest.with_name(f".{dest.name}.tmp")
     try:
-        with open(src, "rb") as fin, open(tmp, "wb") as raw:
-            with gzip.GzipFile(filename=dest.name[:-3], mode="wb", fileobj=raw,
-                               compresslevel=6) as gz:
-                shutil.copyfileobj(fin, gz, 1024 * 1024)
-            raw.flush()
-            os.fsync(raw.fileno())
+        produce(tmp)
+        fd = os.open(tmp, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         os.replace(tmp, dest)
     except BaseException:
         try:
@@ -111,15 +122,31 @@ def _write_gz_atomic(src: Path, dest: Path) -> int:
         except OSError:
             pass
         raise
-    try:
-        dfd = os.open(dest.parent, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass  # fsync de diretório não é suportado em todo FS; o rename já ocorreu
+    _fsync_path(dest.parent)
     return dest.stat().st_size
+
+
+def _write_gz_atomic(src: Path, dest: Path) -> int:
+    """Comprime src em dest (gzip nível 6), atomicamente."""
+    def produce(tmp: Path) -> None:
+        with open(src, "rb") as fin, open(tmp, "wb") as raw:
+            with gzip.GzipFile(filename=dest.name[:-3], mode="wb", fileobj=raw,
+                               compresslevel=6) as gz:
+                shutil.copyfileobj(fin, gz, 1024 * 1024)
+    return _atomic_write(dest, produce)
+
+
+def _copy_atomic(src: Path, dest: Path) -> int:
+    """Copia o backup pronto do disco principal para um volume, atomicamente."""
+    def produce(tmp: Path) -> None:
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            shutil.copyfileobj(fin, fout, 1024 * 1024)
+    return _atomic_write(dest, produce)
+
+
+def _local_backup_dir() -> Path:
+    """_db_backups/ no disco principal: ao lado do arquivo do banco (o SSD)."""
+    return Path(DB_PATH).resolve().parent / _BACKUP_SUBDIR
 
 
 def _unlink_quiet(path: Path) -> bool:
@@ -228,6 +255,17 @@ def _run_db_backup_session() -> dict:
 
 
 def _run_db_backup(db) -> dict:
+    """Gera o backup UMA vez no disco principal e copia o arquivo pronto para os HDDs.
+
+    1. staging: `_db_backups/` ao lado do banco (o SSD). Sem espaço lá, o primeiro
+       HDD que couber. No SSD o snapshot sai mais rápido — a transação de leitura
+       dura menos, e o WAL cresce menos durante a cópia — e o gzip roda uma vez só.
+    2. SQLite: snapshot → quick_check → .db.gz; PostgreSQL: pg_dump → .dump.
+    3. cada HDD saudável recebe uma cópia atômica do arquivo pronto, e é rotacionado.
+    4. no SSD o arquivo é apagado se algum HDD o recebeu (e, com ele, os backups
+       que tinham ficado lá antes). Se nenhum HDD está disponível — LUKS travado
+       depois de uma queda de energia —, o backup FICA no SSD, com rotação, e o
+       job registra isso: protege contra corrupção do banco, não contra o SSD."""
     mj = MaintenanceJob(
         job_type="db-backup",
         status="running",
@@ -239,6 +277,13 @@ def _run_db_backup(db) -> dict:
     mj_id = mj.id
     invalidate_activity()
     log.info(f"[db-backup] job #{mj_id} iniciado")
+
+    def progress(msg: str) -> None:
+        mj = db.get(MaintenanceJob, mj_id)
+        if mj:
+            mj.summary = msg
+            db.commit()
+        invalidate_activity()
 
     is_postgres = bool(DATABASE_URL)
     db_type     = "postgresql" if is_postgres else "sqlite"
@@ -252,116 +297,129 @@ def _run_db_backup(db) -> dict:
         filename = f"nestvault_db_{timestamp}.db.gz"
         pattern  = "nestvault_db_*.db*"
 
-    volumes = healthy_volumes()
-    if not volumes:
-        summary = "Nenhum volume saudável disponível para backup do banco"
-        log.error(f"[db-backup] {summary}")
-        mj = db.get(MaintenanceJob, mj_id)
-        if mj:
-            mj.status = "error"
-            mj.finished_at = datetime.now()
-            mj.summary = summary
-            db.commit()
-        invalidate_activity()
-        return {"db_type": db_type, "files": [], "removed": 0, "error": summary}
-
+    vol_dirs  = [v / _BACKUP_SUBDIR for v in healthy_volumes()]
+    local_dir = _local_backup_dir()
+    # Banco guardado dentro de um volume: o "disco principal" é um HDD, e o
+    # arquivo lá é um backup daquele volume como outro qualquer.
+    vol_resolved   = {d.resolve() for d in vol_dirs}
+    local_is_volume = local_dir in vol_resolved
     db_size = _estimate_db_size()
+    errors: list[str] = []
     saved: list[str] = []
     total_removed = 0
-    errors: list[str] = []
-    # SQLite: um único snapshot validado por execução, comprimido para cada volume.
-    snapshot: Path | None = None
-    gz_size = 0
-    aborted = False
+    raw_size = art_size = 0
+    kept_local: Path | None = None
 
-    try:
-        for vol in volumes:
-            backup_dir = vol / _BACKUP_SUBDIR
+    def prepare(d: Path, need: int) -> bool:
+        """mkdir + limpeza de restos + checagem de espaço; False = pular d."""
+        try:
+            d.mkdir(exist_ok=True)
+        except OSError as e:
+            log.warning(f"[db-backup] Não foi possível criar {d}: {e}")
+            errors.append(f"{d.parent.name}: {e}")
+            return False
+        _cleanup_stale(d)
+        if need <= 0:
+            return True
+        try:
+            free = shutil.disk_usage(d).free
+        except OSError as e:
+            log.warning(f"[db-backup] Não foi possível verificar espaço em {d}: {e}")
+            errors.append(f"{d.parent.name}: não foi possível verificar espaço — {e}")
+            return False
+        if free < need:
+            msg = (f"espaço insuficiente em {d.parent.name}: {_fmt_bytes(free)} livres, "
+                   f"estimativa {_fmt_bytes(need)}")
+            log.warning(f"[db-backup] {msg}")
+            errors.append(msg)
+            return False
+        return True
+
+    # ── 1. staging ──────────────────────────────────────────────────────────
+    # SQLite: snapshot cru + .gz convivem até o snapshot sair.
+    stage_need = db_size if is_postgres else db_size * 2
+    staging: Path | None = None
+    candidates = [local_dir] + [d for d in vol_dirs if d.resolve() != local_dir]
+    for d in candidates:
+        if prepare(d, stage_need):
+            staging = d
+            break
+
+    staged: Path | None = None
+    if staging is not None:
+        staged = staging / filename
+        # ── 2. gera o arquivo, uma vez ──────────────────────────────────────
+        if is_postgres:
+            progress(f"Exportando (pg_dump) para {staged}...")
             try:
-                backup_dir.mkdir(exist_ok=True)
-            except OSError as e:
-                log.warning(f"[db-backup] Não foi possível criar {backup_dir}: {e}")
-                errors.append(f"{vol.name}: {e}")
-                continue
-            _cleanup_stale(backup_dir)
-
-            if db_size > 0:
-                # O volume que recebe o snapshot guarda também o .gz ao lado dele.
-                need = db_size * (2 if not is_postgres and snapshot is None else 1)
-                try:
-                    free = shutil.disk_usage(backup_dir).free
-                except OSError as e:
-                    log.warning(f"[db-backup] Não foi possível verificar espaço em {vol}: {e}")
-                    errors.append(f"{vol.name}: não foi possível verificar espaço — {e}")
-                    continue
-                if free < need:
-                    msg = f"espaço insuficiente em {vol.name}: {_fmt_bytes(free)} livres, estimativa {_fmt_bytes(need)}"
-                    log.warning(f"[db-backup] {msg}")
-                    errors.append(msg)
-                    continue
-                log.debug(f"[db-backup] {vol.name}: {_fmt_bytes(free)} livres, estimativa {_fmt_bytes(need)} — OK")
-
-            dest = backup_dir / filename
-
-            if not is_postgres and snapshot is None:
-                snap = backup_dir / f".snapshot_{timestamp}.db"
-                mj = db.get(MaintenanceJob, mj_id)
-                if mj:
-                    mj.summary = f"Gerando snapshot do SQLite em {snap}..."
-                    db.commit()
-                invalidate_activity()
-                try:
-                    _backup_sqlite(snap)
-                except Exception as e:
-                    # Falha de gravação neste volume: tenta o snapshot no próximo.
-                    log.error(f"[db-backup] Falha ao gerar snapshot em {snap}: {e}")
-                    errors.append(f"{vol.name}: {e}")
-                    _unlink_snapshot(snap)
-                    continue
-                try:
-                    _quick_check(snap)
-                except Exception as e:
-                    # Snapshot inválido: nenhum volume recebe o arquivo.
-                    log.error(f"[db-backup] {e}")
-                    errors.append(str(e))
-                    _unlink_snapshot(snap)
-                    aborted = True
-                    break
-                snapshot = snap
-
-            mj = db.get(MaintenanceJob, mj_id)
-            if mj:
-                mj.summary = f"Exportando para {dest}..."
-                db.commit()
-            invalidate_activity()
-
+                art_size = _atomic_write(staged, _backup_postgres)
+            except Exception as e:
+                log.error(f"[db-backup] Falha ao gerar {staged}: {e}")
+                errors.append(str(e))
+                staged = None
+        else:
+            snap = staging / f".snapshot_{timestamp}.db"
+            progress(f"Gerando snapshot do SQLite em {snap}...")
             try:
-                if is_postgres:
-                    _backup_postgres(dest)
-                else:
-                    gz_size = _write_gz_atomic(snapshot, dest)
+                _backup_sqlite(snap)
+                raw_size = snap.stat().st_size
+                _quick_check(snap)  # inválido: nenhum disco recebe o arquivo
+                progress(f"Comprimindo para {staged}...")
+                art_size = _write_gz_atomic(snap, staged)
+            except Exception as e:
+                log.error(f"[db-backup] Falha ao gerar o backup em {staging}: {e}")
+                errors.append(str(e))
+                staged = None
+            finally:
+                _unlink_snapshot(snap)
+
+    if staged is not None:
+        # ── 3. distribui para os HDDs ───────────────────────────────────────
+        for d in vol_dirs:
+            if d.resolve() == staging.resolve():
+                saved.append(str(staged))
+                log.info(f"[db-backup] Backup salvo: {staged}")
+            else:
+                if not prepare(d, art_size):
+                    continue
+                dest = d / filename
+                progress(f"Copiando para {dest}...")
+                try:
+                    _copy_atomic(staged, dest)
+                except Exception as e:
+                    log.error(f"[db-backup] Falha ao copiar para {dest}: {e}")
+                    errors.append(f"{d.parent.name}: {e}")
+                    continue
                 saved.append(str(dest))
                 log.info(f"[db-backup] Backup salvo: {dest}")
-            except Exception as e:
-                log.error(f"[db-backup] Falha ao gravar em {dest}: {e}")
-                errors.append(f"{vol.name}: {e}")
-                if dest.exists():
-                    if _unlink_quiet(dest):
-                        log.info(f"[db-backup] Arquivo parcial removido: {dest}")
-                continue
-
-            removed = _rotate(backup_dir, pattern, DB_BACKUP_RETENTION)
+            removed = _rotate(d, pattern, DB_BACKUP_RETENTION)
             total_removed += removed
             if removed:
-                log.info(f"[db-backup] {removed} backup(s) antigo(s) removido(s) de {backup_dir}")
-    finally:
-        if snapshot is not None:
-            _unlink_snapshot(snapshot)
+                log.info(f"[db-backup] {removed} backup(s) antigo(s) removido(s) de {d}")
 
-    if saved and not aborted:
-        parts = [f"{len(saved)} volume(s) — tipo: {db_type}"]
-        if not is_postgres and db_size > 0:
-            parts.append(f"{_fmt_bytes(db_size)} → {_fmt_bytes(gz_size)} (gz)")
+        # ── 4. o que fica no disco principal ────────────────────────────────
+        if staging == local_dir and not local_is_volume:
+            if saved:
+                # Movido: sai o de agora e os que tinham ficado no SSD com os
+                # discos fora — os HDDs já têm um backup mais novo.
+                for f in sorted(local_dir.glob(pattern)):
+                    _unlink_quiet(f)
+            else:
+                kept_local = staged
+                total_removed += _rotate(local_dir, pattern, DB_BACKUP_RETENTION)
+                log.warning(f"[db-backup] Nenhum disco de backup disponível — "
+                            f"backup mantido no disco principal: {staged}")
+
+    size_note = (f"{_fmt_bytes(raw_size)} → {_fmt_bytes(art_size)} (gz)"
+                 if not is_postgres and raw_size else None)
+    if saved or kept_local:
+        if saved:
+            parts = [f"{len(saved)} volume(s) — tipo: {db_type}"]
+        else:
+            parts = [f"⚠ nenhum disco de backup disponível — mantido no disco principal "
+                     f"({local_dir}) — tipo: {db_type}"]
+        if size_note:
+            parts.append(size_note)
         if total_removed:
             parts.append(f"{total_removed} backup(s) antigo(s) removido(s)")
         if errors:
@@ -370,7 +428,7 @@ def _run_db_backup(db) -> dict:
         summary = " — ".join(parts)
     else:
         status  = "error"
-        summary = f"Nenhum backup criado — erros: {'; '.join(errors)}"
+        summary = f"Nenhum backup criado — erros: {'; '.join(errors) or 'nenhum destino disponível'}"
 
     log.info(f"[db-backup] {summary}")
     mj = db.get(MaintenanceJob, mj_id)
@@ -381,7 +439,8 @@ def _run_db_backup(db) -> dict:
         db.commit()
     invalidate_activity()
 
-    result = {"db_type": db_type, "files": saved, "removed": total_removed}
+    result = {"db_type": db_type, "files": saved or ([str(kept_local)] if kept_local else []),
+              "removed": total_removed, "kept_local": kept_local is not None}
     if status == "error":
         result["error"] = summary
     return result
