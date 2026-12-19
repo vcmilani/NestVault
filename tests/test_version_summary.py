@@ -273,3 +273,94 @@ def test_refresh_de_painel(client):
 def test_refresh_de_painel_exige_admin(two_users):
     _admin, alice, _bob = two_users
     assert alice.post("/api/stats/panels/exclusive/refresh").status_code == 403
+
+
+# -- "database is locked": aviso de uma linha e rodada encerrada -----------------
+
+def _locked_error():
+    import sqlite3
+    from sqlalchemy.exc import OperationalError
+    return OperationalError("UPDATE backup_versions ...", {}, sqlite3.OperationalError("database is locked"))
+
+
+def test_banco_ocupado_encerra_a_rodada_sem_traceback(client, monkeypatch, caplog):
+    make_backup(client, "b1")
+    for k in ("v1", "v2", "v3"):
+        _done(client, "b1", k, {f"/{k}": k.encode()})
+    monkeypatch.setattr(version_summary, "INLINE_MAX", 0)
+    # Limpa os resumos para as três voltarem a ficar pendentes.
+    db = m.SessionLocal()
+    try:
+        db.query(BackupVersion).update({"sum_status": None}, synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+    calls = []
+
+    def locked(db, vid, prev_map):
+        calls.append(vid)
+        raise _locked_error()
+
+    monkeypatch.setattr(version_summary, "summarize", locked)
+    db = m.SessionLocal()
+    try:
+        with caplog.at_level("WARNING", logger="backup-server"):
+            assert version_summary.summarize_pending(db) == (0, 3)
+    finally:
+        db.close()
+
+    assert len(calls) == 1  # parou na primeira, sem esperar pelas outras
+    recs = [r for r in caplog.records if "version-summary" in r.getMessage()]
+    assert len(recs) == 1 and recs[0].levelname == "WARNING"
+    assert "database is locked" in recs[0].getMessage()
+    assert recs[0].exc_info is None  # sem traceback
+
+
+def test_outros_erros_seguem_com_traceback_e_nao_param(client, monkeypatch, caplog):
+    make_backup(client, "b1")
+    for k in ("v1", "v2"):
+        _done(client, "b1", k, {f"/{k}": k.encode()})
+    db = m.SessionLocal()
+    try:
+        db.query(BackupVersion).update({"sum_status": None}, synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+    calls = []
+
+    def broken(db, vid, prev_map):
+        calls.append(vid)
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(version_summary, "summarize", broken)
+    db = m.SessionLocal()
+    try:
+        with caplog.at_level("ERROR", logger="backup-server"):
+            version_summary.summarize_pending(db)
+    finally:
+        db.close()
+    assert len(calls) == 2
+    assert all(r.exc_info for r in caplog.records if "falha ao resumir" in r.getMessage())
+
+
+def test_stats_com_banco_ocupado_nao_esperam_cada_versao(client, monkeypatch):
+    make_backup(client, "b1")
+    for k in ("v1", "v2"):
+        _done(client, "b1", k, {f"/{k}": k.encode()})
+    db = m.SessionLocal()
+    try:
+        db.query(BackupVersion).update({"sum_status": None}, synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+    calls = []
+
+    def locked(db, vid, prev_map):
+        calls.append(vid)
+        raise _locked_error()
+
+    monkeypatch.setattr(version_summary, "summarize", locked)
+    data = client.get("/api/stats", params={"refresh": True}).json()
+    assert len(calls) == 1
+    assert data["summaries_pending"] == 2

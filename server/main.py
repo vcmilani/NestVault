@@ -1,5 +1,5 @@
 """
-NestVault  v10.6.0
+NestVault  v10.6.1
 Otimizacoes de performance:
 - Upload faz streaming para disco (nao carrega na RAM)
 - Hash calculado durante o stream (single-pass)
@@ -630,7 +630,7 @@ async def lifespan(_: FastAPI):
 # /docs, /redoc e /openapi.json ficam fechados por padrão (server.expose_docs):
 # descreviam toda a API, com nomes de headers e rotas, sem login.
 _DOCS = {} if config.get("server.expose_docs") else {"docs_url": None, "redoc_url": None, "openapi_url": None}
-app = FastAPI(title="NestVault", version="10.6.0", lifespan=lifespan, **_DOCS)
+app = FastAPI(title="NestVault", version="10.6.1", lifespan=lifespan, **_DOCS)
 app.include_router(rclone_router, prefix="/rclone", tags=["rclone"])
 app.include_router(cloud_ui_router, prefix="/cloud", tags=["cloud"])
 
@@ -3316,12 +3316,13 @@ def all_backup_disk_summary(db: Session = Depends(get_db)):
     if not sha_rows:
         return {row.backup_label: [] for row in latest_rows}
 
-    all_shas = list({r.sha256 for r in sha_rows})
-
+    # Subquery, não a lista de sha256 em Python: num acervo médio ela passa de
+    # 32766 itens, o teto de parâmetros do SQLite ("too many SQL variables").
+    latest_shas = select(VersionFile.sha256).where(VersionFile.version_id.in_(vid_list))
     copy_rows = (
         db.query(FileContentCopy.sha256, FileContentCopy.volume_path, FileContent.size)
         .join(FileContent, FileContent.sha256 == FileContentCopy.sha256)
-        .filter(FileContentCopy.sha256.in_(all_shas))
+        .filter(FileContentCopy.sha256.in_(latest_shas))
         .all()
     )
     sha_copies: dict[str, list] = defaultdict(list)

@@ -725,7 +725,7 @@ class ReplicationProgress:
 def rereplicate_all(db, on_progress=None, prefix: str = "") -> tuple[int, int]:
     """Re-replica tudo que está abaixo do fator alvo. on_progress(msg) recebe o
     progresso "Re-replicando: X / Y arquivo(s) (Z%) · bytes" periodicamente."""
-    from database import FileContent, FileContentCopy
+    from database import FileContent, FileContentCopy, chunked
     from sqlalchemy import func
     import cloud_replicas
     target = target_replicas()
@@ -751,13 +751,16 @@ def rereplicate_all(db, on_progress=None, prefix: str = "") -> tuple[int, int]:
              f" — ~{fmt_bytes(total_bytes)} a copiar")
     progress = ReplicationProgress("rereplicate-all", len(underfilled), total_bytes, db, on_progress, prefix)
     sha256_list = [sha256 for sha256, _, _ in underfilled]
-    copy_query = db.query(FileContentCopy).filter(FileContentCopy.sha256.in_(sha256_list))
-    if degraded_strs:
-        copy_query = copy_query.filter(~FileContentCopy.volume_path.in_(degraded_strs))
     source_map: dict[str, FileContentCopy] = {}
-    for copy in copy_query.all():
-        if copy.sha256 not in source_map:
-            source_map[copy.sha256] = copy
+    # Em lotes (teto de parâmetros do SQLite): subir o fator de replicação deixa
+    # o acervo inteiro sub-replicado de uma vez.
+    for chunk in chunked(sha256_list):
+        copy_query = db.query(FileContentCopy).filter(FileContentCopy.sha256.in_(chunk))
+        if degraded_strs:
+            copy_query = copy_query.filter(~FileContentCopy.volume_path.in_(degraded_strs))
+        for copy in copy_query.all():
+            if copy.sha256 not in source_map:
+                source_map[copy.sha256] = copy
     for sha256, size, _ in underfilled:
         source = source_map.get(sha256)
         if not source:
@@ -817,7 +820,7 @@ def cleanup_excess_copies(db) -> int:
     no disco com o tamanho esperado. Uma cópia ausente, truncada ou num disco que
     sumiu sem ainda ter sido marcado degraded nunca é "mantida" no lugar de uma
     cópia legível."""
-    from database import FileContent, FileContentCopy
+    from database import FileContent, FileContentCopy, chunked
     from sqlalchemy import func
     from collections import defaultdict
     if _degraded_volumes:
@@ -845,13 +848,13 @@ def cleanup_excess_copies(db) -> int:
     log.info(f"[cleanup-excess] {len(overfilled)} arquivo(s) com cópias excedentes — alvo: {target}"
              + (f" (Cloud: {cloud_target})" if cloud_target > target else ""))
     sha256_list = [sha256 for sha256, _ in overfilled]
-    fc_map = {
-        fc.sha256: fc
-        for fc in db.query(FileContent).filter(FileContent.sha256.in_(sha256_list)).all()
-    }
+    fc_map: dict[str, FileContent] = {}
     copies_map: dict[str, list] = defaultdict(list)
-    for copy in db.query(FileContentCopy).filter(FileContentCopy.sha256.in_(sha256_list)).all():
-        copies_map[copy.sha256].append(copy)
+    for chunk in chunked(sha256_list):  # teto de parâmetros do SQLite
+        for fc in db.query(FileContent).filter(FileContent.sha256.in_(chunk)).all():
+            fc_map[fc.sha256] = fc
+        for copy in db.query(FileContentCopy).filter(FileContentCopy.sha256.in_(chunk)).all():
+            copies_map[copy.sha256].append(copy)
     for sha256, _ in overfilled:
         primary = fc_map.get(sha256)
         if primary is None:

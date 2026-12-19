@@ -28,11 +28,9 @@ from sqlalchemy.orm import Session
 
 import storage
 from database import (BackupID, BackupVersion, FileContent, FileContentCopy, VersionFile,
-                      SERVER_KIND, SERVER_LIVE_KEY, TRASHED_STATUS)
+                      SERVER_KIND, SERVER_LIVE_KEY, TRASHED_STATUS, chunked)
 
 log = logging.getLogger("backup-server")
-
-_CHUNK = 500
 
 # Sessão das tarefas em background. main.py aponta para o SessionLocal dele (que
 # os testes trocam pelo banco do teste); sem isso, usa o do database.
@@ -46,9 +44,8 @@ def _session() -> Session:
     return SessionLocal()
 
 
-def _chunks(items: list[str]):
-    for i in range(0, len(items), _CHUNK):
-        yield items[i:i + _CHUNK]
+# Lotes de IN (...) — helper comum em database.chunked (teto de parâmetros do SQLite).
+_chunks = chunked
 
 
 def _live_label():

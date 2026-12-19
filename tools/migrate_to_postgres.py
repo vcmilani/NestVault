@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-migrate_to_postgres.py — NestVault v7.6
+migrate_to_postgres.py — NestVault v10.6
 Migra todos os dados de um banco SQLite para PostgreSQL.
 
 Uso:
@@ -10,6 +10,9 @@ Uso:
 
 O script é idempotente: registros já existentes no destino são ignorados
 (INSERT ... ON CONFLICT DO NOTHING). Pode ser re-executado com segurança.
+
+As tabelas e colunas vêm do schema do servidor (server/database.py), em ordem de
+foreign keys — ver migrate_common.py.
 """
 
 import argparse
@@ -18,23 +21,12 @@ import sys
 import time
 from datetime import datetime
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sqlalchemy import BigInteger, Boolean, create_engine, inspect, text
 from sqlalchemy.pool import NullPool
 
-# Tabelas na ordem correta de inserção (respeitando foreign keys)
-TABLES_IN_ORDER = [
-    "backup_ids",
-    "file_contents",
-    "rclone_backup_jobs",
-    "maintenance_jobs",
-    "ssd_cache_pending_moves",
-    "disk_snapshots",
-    "backup_versions",
-    "file_content_copies",
-    "version_files",
-]
+import migrate_common as mc
 
 BATCH_SIZE = 500
 
@@ -131,7 +123,8 @@ def _try_fetch(src_conn, cols_str: str, table: str, limit: int, offset: int):
         return None
 
 
-def _migrate_table(src_conn, dst_conn, table: str, bool_cols: set[str]) -> tuple[int, int]:
+def _migrate_table(src_conn, dst_conn, table: str, columns: list[str],
+                   bool_cols: set[str]) -> tuple[int, int]:
     """Retorna (migrated, skipped)."""
     total = _count_safe(src_conn, table)
     total_str = str(total) if total is not None else "?"
@@ -140,10 +133,7 @@ def _migrate_table(src_conn, dst_conn, table: str, bool_cols: set[str]) -> tuple
         print(f"  [{table}] vazia — pulando")
         return 0, 0
 
-    # Descobre colunas da tabela no SQLite
-    cols_result = src_conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
-    columns = [row[1] for row in cols_result]
-    cols_str = ", ".join(columns)
+    cols_str = ", ".join(f'"{c}"' for c in columns)
     placeholders = ", ".join(f":{c}" for c in columns)
 
     insert_sql = text(
@@ -230,17 +220,10 @@ def _migrate_table(src_conn, dst_conn, table: str, bool_cols: set[str]) -> tuple
     return migrated, skipped
 
 
-TABLES_WITH_INT_PK = [
-    "backup_ids", "backup_versions", "file_content_copies",
-    "version_files", "maintenance_jobs", "rclone_backup_jobs",
-    "disk_snapshots",
-]
-
-
-def _reset_sequences(engine) -> None:
+def _reset_sequences(engine, tables: list[str]) -> None:
     print("\n[seq] Resetando sequences para MAX(id)...")
     with engine.connect() as conn:
-        for table in TABLES_WITH_INT_PK:
+        for table in tables:
             try:
                 seq = conn.execute(
                     text("SELECT pg_get_serial_sequence(:t, 'id')"), {"t": table}
@@ -261,7 +244,8 @@ def main():
     )
     parser.add_argument("--sqlite",   required=True, help="Caminho para o arquivo .db do SQLite")
     parser.add_argument("--postgres", required=True, help="URL de conexão PostgreSQL (postgresql://...)")
-    parser.add_argument("--dry-run",  action="store_true", help="Apenas verifica a conexão, não migra dados")
+    parser.add_argument("--dry-run",  action="store_true",
+                        help="Verifica conexões e mostra o plano; não grava nada no destino")
     args = parser.parse_args()
 
     # --- Conexões ---
@@ -279,10 +263,13 @@ def main():
         print(f"ERRO ao criar engine PostgreSQL: {e}", file=sys.stderr)
         sys.exit(1)
 
+    metadata = mc.load_metadata()
+
     with src_engine.connect() as src_conn, dst_engine.connect() as dst_conn:
         # Verifica tabelas no SQLite
         src_tables = inspect(src_engine).get_table_names()
-        print(f"[3/4] Tabelas encontradas no SQLite: {', '.join(src_tables)}")
+        tables, missing, unknown = mc.plan_tables(metadata, src_tables)
+        print(f"[3/4] {len(tables)} tabela(s) do schema a migrar: {', '.join(tables)}")
 
         # Verifica integridade do SQLite
         print("[3b/4] Verificando integridade do SQLite...")
@@ -300,44 +287,55 @@ def main():
         else:
             print("  ✅ Integridade OK\n")
 
-        # Verifica se o PostgreSQL já tem dados
-        from database import Base
-        print("[4/4] Criando schema no PostgreSQL (se necessário)...")
-        Base.metadata.create_all(bind=dst_engine)
-        _fix_column_types(dst_engine, Base.metadata)
+        col_plan = mc.plan_columns(src_engine, dst_engine, metadata, tables)
+        dropped_any = mc.report_plan("PostgreSQL", missing, unknown, col_plan)
 
-        existing_rows = 0
-        for table in TABLES_IN_ORDER:
-            if table in src_tables:
-                try:
-                    existing_rows += _count(dst_conn, table)
-                except Exception:
-                    pass
+        # Só conta tabelas que já existem: no Postgres, uma consulta que falha
+        # aborta a transação e as seguintes falhariam também.
+        dst_existing = set(inspect(dst_engine).get_table_names())
+        existing_rows = sum(_count(dst_conn, t) for t in tables if t in dst_existing)
+
+        if args.dry_run:
+            print("\n[dry-run] Linhas na origem:")
+            for t in tables:
+                n = _count_safe(src_conn, t)
+                print(f"  {t:<30} {n if n is not None else '?':>10}")
+            if existing_rows:
+                print(f"\n  O PostgreSQL já contém {existing_rows} registros.")
+            print("\n[dry-run] Conexões OK. Nada foi gravado.")
+            return
+
+        if dropped_any and not mc.confirm("Continuar descartando essas colunas?"):
+            print("Migração cancelada.")
+            sys.exit(0)
 
         if existing_rows > 0:
             print(f"\n⚠️  O banco PostgreSQL já contém {existing_rows} registros.")
-            resp = input("   Continuar mesmo assim? Duplicatas serão ignoradas. [s/N] ").strip().lower()
-            if resp != "s":
+            if not mc.confirm("Continuar mesmo assim? Duplicatas serão ignoradas, não atualizadas."):
                 print("Migração cancelada.")
                 sys.exit(0)
 
-        if args.dry_run:
-            print("\n[dry-run] Conexões OK. Nenhum dado foi migrado.")
-            return
+        print("[4/4] Criando schema no PostgreSQL (se necessário)...")
+        dst_conn.rollback()  # fecha a transação de leitura antes do DDL
+        metadata.create_all(bind=dst_engine)
+        _fix_column_types(dst_engine, metadata)
+        col_plan = mc.plan_columns(src_engine, dst_engine, metadata, tables)
 
         # --- Migração ---
         print(f"\nIniciando migração — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
         t0 = time.time()
         summary: dict[str, tuple[int, int]] = {}  # table → (migrated, skipped)
 
-        for table in TABLES_IN_ORDER:
-            if table not in src_tables:
-                print(f"  [{table}] não existe no SQLite — pulando")
-                continue
-            bool_cols = _bool_columns(table, Base.metadata)
+        for table in tables:
+            bool_cols = _bool_columns(table, metadata)
             try:
-                summary[table] = _migrate_table(src_conn, dst_conn, table, bool_cols)
+                summary[table] = _migrate_table(
+                    src_conn, dst_conn, table, col_plan[table]["columns"], bool_cols)
             except Exception as e:
+                try:
+                    dst_conn.rollback()
+                except Exception:
+                    pass
                 print(f"  [{table}] ❌ ERRO FATAL (tabela ignorada): {e}")
                 summary[table] = (0, -1)  # -1 = tabela inacessível
 
@@ -368,10 +366,11 @@ def main():
             print("     sqlite3 backup.db \".recover\" | sqlite3 backup_recovered.db")
             print("   e rode a migração novamente com --sqlite backup_recovered.db")
         else:
-            print("\n✅ Pronto! Configure DATABASE_URL e reinicie o NestVault.")
+            print("\n✅ Pronto! Preencha database.url em server/config.json (ou Configurações →")
+            print("   Banco de dados) e reinicie o NestVault.")
 
         # Reset sequences so new INSERTs don't collide with migrated IDs
-        _reset_sequences(dst_engine)
+        _reset_sequences(dst_engine, mc.integer_pk_tables(metadata))
 
 
 if __name__ == "__main__":

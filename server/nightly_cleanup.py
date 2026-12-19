@@ -9,10 +9,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from database import SessionLocal, BackupID, BackupVersion, FileContent, FileContentCopy, VersionFile, MaintenanceJob, SsdCachePendingMove, engine, TRASHED_STATUS, SERVER_KIND
+from database import SessionLocal, BackupID, BackupVersion, FileContent, FileContentCopy, VersionFile, MaintenanceJob, SsdCachePendingMove, engine, TRASHED_STATUS, SERVER_KIND, SQLITE_MAINTENANCE_LOCK, chunked
 from sqlalchemy import func, delete, exists
 from cache_state import invalidate_activity
 import auth
+import config
 
 log = logging.getLogger("backup-server")
 
@@ -148,12 +149,15 @@ def _cleanup_orphan_contents(
     size_by_sha   = {fc.sha256: fc.size      for fc in candidates}
     stored_by_sha = {fc.sha256: fc.stored_at for fc in candidates}
     copies_by_sha: dict[str, list[dict]] = {}
-    for c in db.query(FileContentCopy).filter(FileContentCopy.sha256.in_(orphan_shas)).all():
-        copies_by_sha.setdefault(c.sha256, []).append({"id": c.id, "stored_at": c.stored_at})
     # SsdCachePendingMove é FK child de FileContent — deve ser deletado antes do parent.
     ssd_moves_by_sha: dict[str, str] = {}
-    for m in db.query(SsdCachePendingMove).filter(SsdCachePendingMove.sha256.in_(orphan_shas)).all():
-        ssd_moves_by_sha[m.sha256] = m.ssd_path
+    # Em lotes: a limpeza noturna roda sem limit, e a lista de órfãos passa do
+    # teto de parâmetros do SQLite depois de uma remoção grande.
+    for chunk in chunked(orphan_shas):
+        for c in db.query(FileContentCopy).filter(FileContentCopy.sha256.in_(chunk)).all():
+            copies_by_sha.setdefault(c.sha256, []).append({"id": c.id, "stored_at": c.stored_at})
+        for m in db.query(SsdCachePendingMove).filter(SsdCachePendingMove.sha256.in_(chunk)).all():
+            ssd_moves_by_sha[m.sha256] = m.ssd_path
 
     # Encerra a transação de leitura: próximas operações enxergam o estado mais recente do DB,
     # inclusive VersionFiles commitados por uploads concorrentes desde o snapshot acima.
@@ -590,8 +594,21 @@ def _version_keys(versions, ids: list[int], shown: int = 5) -> str:
     return ", ".join(keys[:shown]) + (f" … (+{rest})" if rest > 0 else "")
 
 
+_WEEKDAYS = ("segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo")
+
+
+def _vacuum_due(now: datetime) -> bool:
+    """VACUUM é semanal: trava todas as escritas do SQLite enquanto reescreve o
+    arquivo (minutos num banco grande), e quem tentasse gravar nesse meio-tempo
+    — upload, rclone, resumo por versão — morria com "database is locked" após o
+    busy_timeout de 60s. O espaço que ele devolve numa noite comum é pequeno: as
+    páginas livres são reaproveitadas pelas próprias escritas até o próximo."""
+    return now.weekday() == config.get("database.vacuum_weekday")
+
+
 def run_nightly_cleanup() -> None:
     """Executa a limpeza noturna de versões conforme política de retenção."""
+    vacuum_now = engine.dialect.name == "sqlite" and _vacuum_due(datetime.now())
     db = SessionLocal()
     mj = MaintenanceJob(
         job_type="nightly-cleanup",
@@ -912,7 +929,7 @@ def run_nightly_cleanup() -> None:
         mj = db.get(MaintenanceJob, mj_id)
         if mj:
             mj.summary = ("Compactando o banco de dados (VACUUM)..."
-                          if engine.dialect.name == "sqlite" else summary)
+                          if vacuum_now else summary)
             db.commit()
         invalidate_activity()
 
@@ -938,6 +955,9 @@ def run_nightly_cleanup() -> None:
     # marca páginas como livres na freelist, sem encolher o arquivo.
     if engine.dialect.name != "sqlite":
         log.info("[nightly-cleanup] Backend não-SQLite — VACUUM ignorado")
+    elif not vacuum_now:
+        log.info("[nightly-cleanup] VACUUM é semanal — próximo na "
+                 f"{_WEEKDAYS[config.get('database.vacuum_weekday')]}")
     else:
         try:
             # AUTOCOMMIT pela API do SQLAlchemy, não mutando o driver: a versão
@@ -947,10 +967,13 @@ def run_nightly_cleanup() -> None:
             # rodava sem transação — commit/rollback viravam no-op, inclusive o
             # rollback de proteção de _cleanup_orphan_contents. execution_options
             # restaura o nível original ao devolver a conexão ao pool.
-            log.info("[nightly-cleanup] iniciando VACUUM")
-            _t0 = time.monotonic()
-            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-                conn.exec_driver_sql("VACUUM")
+            # Espera um backup do banco em andamento: VACUUM durante a cópia
+            # incharia o WAL até o tamanho do banco (checkpoint bloqueado).
+            with SQLITE_MAINTENANCE_LOCK:
+                log.info("[nightly-cleanup] iniciando VACUUM")
+                _t0 = time.monotonic()
+                with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                    conn.exec_driver_sql("VACUUM")
             log.info(f"[nightly-cleanup] VACUUM concluído em {time.monotonic() - _t0:.0f}s "
                      f"— espaço em disco liberado")
         except Exception as exc:
