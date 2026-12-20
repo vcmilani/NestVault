@@ -1,5 +1,5 @@
 """
-NestVault  v10.6.1
+NestVault  v10.6.2
 Otimizacoes de performance:
 - Upload faz streaming para disco (nao carrega na RAM)
 - Hash calculado durante o stream (single-pass)
@@ -183,6 +183,7 @@ import stats_panels
 # é mantido: cada sha256 é commitado individualmente, sem commit final agregado.
 from nightly_cleanup import _cleanup_orphan_contents as _cleanup_orphan_contents_no_commit
 from nightly_cleanup import orphan_filter as _orphan_filter
+from nightly_cleanup import _delete_versions
 from auth import (get_current_user, is_admin, require_admin, require_owner_or_admin,
                   reset_pin_attempts)
 from cloud.rclone_router import router as rclone_router
@@ -630,7 +631,7 @@ async def lifespan(_: FastAPI):
 # /docs, /redoc e /openapi.json ficam fechados por padrão (server.expose_docs):
 # descreviam toda a API, com nomes de headers e rotas, sem login.
 _DOCS = {} if config.get("server.expose_docs") else {"docs_url": None, "redoc_url": None, "openapi_url": None}
-app = FastAPI(title="NestVault", version="10.6.1", lifespan=lifespan, **_DOCS)
+app = FastAPI(title="NestVault", version="10.6.2", lifespan=lifespan, **_DOCS)
 app.include_router(rclone_router, prefix="/rclone", tags=["rclone"])
 app.include_router(cloud_ui_router, prefix="/cloud", tags=["cloud"])
 
@@ -1591,10 +1592,7 @@ def _auto_cleanup_if_needed(db: Session, exclude_version_id: Optional[int] = Non
 
     names = [f"{v.backup_label}/{v.version_key}" for v in stale]
     stale_ids = [v.id for v in stale]
-    db.query(VersionFile).filter(VersionFile.version_id.in_(stale_ids)).delete(synchronize_session=False)
-    for v in stale:
-        db.delete(v)
-    db.commit()
+    _delete_versions(db, stale_ids)
     _, freed = _cleanup_orphan_contents(db)
     ok = _volumes_with_free_space()
     log.info(f"[auto-cleanup] {len(stale)} versão(ões) incomplete/failed removida(s) "
@@ -1620,7 +1618,7 @@ def _cleanup_orphan_contents(db: Session) -> tuple[int, int]:
 _BG_CLEANUP_BATCH = 500
 # Tamanho da página keyset do _bg_encrypt_existing (ver o loop lá).
 _ENCRYPT_PAGE = 200
-_VERSION_DELETE_BATCH = 50  # versões por lote para evitar lock prolongado
+_VERSION_DELETE_BATCH = 50  # versões por linha de progresso (cada uma é uma transação)
 
 
 def _log_sample(items: list[str], shown: int = 3) -> str:
@@ -1798,13 +1796,7 @@ def _bg_bulk_delete_versions(
             for i in range(0, total, _VERSION_DELETE_BATCH):
                 batch = versions[i:i + _VERSION_DELETE_BATCH]
                 batch_ids = [vid for vid, _, _ in batch]
-                deleted_files = db.query(VersionFile).filter(VersionFile.version_id.in_(batch_ids)).delete(
-                    synchronize_session=False
-                )
-                db.query(BackupVersion).filter(BackupVersion.id.in_(batch_ids)).delete(
-                    synchronize_session=False
-                )
-                db.commit()
+                deleted_files = _delete_versions(db, batch_ids)
                 total_files += deleted_files
                 done_so_far = min(i + _VERSION_DELETE_BATCH, total)
                 pct = round(done_so_far / total * 100) if total else 100
@@ -3626,7 +3618,8 @@ def delete_backup(label: str, background_tasks: BackgroundTasks, db: Session = D
                    user: User = Depends(get_current_user)):
     b = _get_backup_or_404(label, db, user)
     version_ids = [
-        r.id for r in db.query(BackupVersion.id).filter(BackupVersion.backup_label == label).all()
+        r.id for r in db.query(BackupVersion.id).filter(BackupVersion.backup_label == label)
+        .order_by(BackupVersion.created_at, BackupVersion.id).all()
     ]
     # Pasta do servidor inteira saindo do Cloud: o que existe em algum backup volta
     # ao fator do storage (cloud_replicas). Lido antes de apagar os VersionFile.
@@ -3641,15 +3634,16 @@ def delete_backup(label: str, background_tasks: BackgroundTasks, db: Session = D
         log.warning(f"[trash] Label [{label}] ({n} versão(ões)) enviado à lixeira por '{user.username}'")
         return BackupDeletedResponse(status="deleted", label=label, trashed=True,
                                      purge_after=_trash_purge_after(now))
-    if version_ids:
-        db.query(VersionFile).filter(VersionFile.version_id.in_(version_ids)).delete(
-            synchronize_session=False
-        )
-    db.query(BackupVersion).filter(BackupVersion.backup_label == label).delete(
-        synchronize_session=False
-    )
+    # Uma transação por versão, da mais antiga para a mais nova: interrompida no
+    # meio, sobram as versões mais recentes, inteiras, e basta excluir de novo.
+    _delete_versions(db, version_ids)
+    # O label sai por último, junto com o que um cliente tenha criado nesse meio
+    # tempo (normalmente nada) — senão a FK de backup_versions barraria o DELETE.
+    late_ids = db.query(BackupVersion.id).filter(BackupVersion.backup_label == label)
+    db.query(VersionFile).filter(VersionFile.version_id.in_(late_ids)).delete(synchronize_session=False)
+    db.query(BackupVersion).filter(BackupVersion.backup_label == label).delete(synchronize_session=False)
     cloud_drive.forget(db, label)
-    db.delete(b)
+    db.query(BackupID).filter(BackupID.label == label).delete(synchronize_session=False)
     db.commit()
     invalidate_activity()
     log.info(f"[delete] Label [{label}] excluído — limpeza de órfãos em background")
@@ -3874,11 +3868,8 @@ def delete_version(label: str, version_key: str, background_tasks: BackgroundTas
                                       purge_after=_trash_purge_after(now))
     # Bulk delete em vez de db.delete(v): o cascade delete-orphan de
     # BackupVersion.files carregaria e deletaria cada VersionFile individualmente
-    # — uma versão com 100k arquivos vira 100k DELETEs. Mesmo par de queries que
-    # delete_backup já usa.
-    db.query(VersionFile).filter(VersionFile.version_id == v.id).delete(synchronize_session=False)
-    db.query(BackupVersion).filter(BackupVersion.id == v.id).delete(synchronize_session=False)
-    db.commit()
+    # — uma versão com 100k arquivos vira 100k DELETEs.
+    _delete_versions(db, [v.id])
     invalidate_activity()
     log.info(f"[delete] Versão {label}/{version_key} excluída — limpeza em background")
     background_tasks.add_task(_bg_cleanup_orphan_contents)
