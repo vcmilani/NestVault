@@ -4,6 +4,12 @@ Histórico de versões do NestVault. Veja o [README](README.md) para instalaçã
 
 ---
 
+**v10.6.2** — apagar versões não trava mais o banco **SQLite**.
+
+- **Uma transação por versão.** A limpeza noturna e as limpezas por data e por quantidade apagavam 50 versões por transação. O auto-cleanup e a exclusão de um backup apagavam tudo numa só. O SQLite tem um escritor por vez, então uploads e jobs esperavam o lote inteiro e podiam falhar com `database is locked`. Agora cada versão é uma transação, com uma pausa de 100 ms entre elas para os outros escritores entrarem. Num teste com 1 milhão de linhas, a maior espera de outro escritor caiu de 3,8 s para 0,2 s. A exclusão em si demora mais.
+- **Exclusão interrompida.** Uma versão sai inteira ou não sai. Se a exclusão de um backup parar no meio, sobram as versões mais recentes, e basta excluir de novo.
+- **Aviso no log.** Uma versão que segure o banco por 5 s ou mais gera uma linha `[delete-versions]` com o id, o número de arquivos e a duração.
+
 **v10.6.1** — backup do banco **SQLite** comprimido, validado e gravado de forma atômica.
 
 - **Gerado no disco do sistema, copiado para os HDDs.** Antes o `sqlite3.backup()` rodava de novo para cada volume, lendo o banco N vezes. Agora o backup (SQLite ou `pg_dump`) é gerado **uma vez** em `_db_backups/` na pasta do servidor, no disco do sistema, mesmo que `database.path` aponte para um HD, e o arquivo pronto é copiado para cada HDD. No SSD a transação de leitura do snapshot dura menos, o WAL cresce menos e o gzip roda uma vez só. Sem espaço no disco do sistema, o primeiro HDD que couber faz esse papel. Depois da cópia, o arquivo sai do disco do sistema.

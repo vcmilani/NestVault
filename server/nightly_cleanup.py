@@ -21,7 +21,12 @@ _SIX_HOURS  = timedelta(hours=6)
 _ONE_DAY    = timedelta(hours=24)
 _ONE_MONTH  = timedelta(days=30)
 _SIX_MONTHS = timedelta(days=180)
-_BATCH      = 50
+# Pausa entre transações de _delete_versions no SQLite. Quem espera o lock não
+# entra em fila: tenta de novo a cada ~100 ms, e commits colados uns nos outros
+# poderiam deixá-lo de fora até o busy_timeout estourar.
+_WRITE_PAUSE_SECONDS = 0.1
+# Acima disto, uma transação de exclusão vira aviso no log.
+_SLOW_DELETE_SECONDS = 5.0
 
 _TMP_PREFIXES = ("_cloud_tmp_", "_rclone_tmp_", "_tmp_", "_enc_")
 # Prefixos de diretórios de staging temporários (download em lote do rclone).
@@ -64,13 +69,33 @@ def _unclaim(claimed: list[tuple[Path, Path]]) -> None:
             log.error(f"[cleanup-orphans] não foi possível devolver {target} para {orig}: {e}")
 
 
-def _delete_versions(db, version_ids: list[int]) -> None:
-    """Deleta versões e seus VersionFiles em lotes."""
-    for i in range(0, len(version_ids), _BATCH):
-        batch = version_ids[i:i + _BATCH]
-        db.query(VersionFile).filter(VersionFile.version_id.in_(batch)).delete(synchronize_session=False)
-        db.query(BackupVersion).filter(BackupVersion.id.in_(batch)).delete(synchronize_session=False)
+def _delete_versions(db, version_ids: list[int]) -> int:
+    """Apaga versões e seus VersionFiles, uma transação por versão. Retorna o nº
+    de VersionFiles removidos.
+
+    O SQLite tem um escritor por vez: com 50 versões por transação, os uploads
+    esperavam o lote inteiro e podiam falhar com "database is locked". Não dividir
+    também as linhas de uma versão é de propósito: uma queda no meio deixaria uma
+    versão "done" sem parte dos arquivos, parecendo íntegra."""
+    is_sqlite = db.get_bind().dialect.name == "sqlite"
+    total_files = 0
+    for i, vid in enumerate(version_ids):
+        if i and is_sqlite:
+            time.sleep(_WRITE_PAUSE_SECONDS)
+        # UPDATE sem efeito: pega o lock de escrita antes de ligar o cronômetro,
+        # para o aviso medir o tempo com o lock, e não a espera por outro escritor.
+        db.query(BackupVersion).filter(BackupVersion.id == vid).update(
+            {BackupVersion.status: BackupVersion.status}, synchronize_session=False)
+        t0 = time.monotonic()
+        files = db.query(VersionFile).filter(VersionFile.version_id == vid).delete(synchronize_session=False)
+        db.query(BackupVersion).filter(BackupVersion.id == vid).delete(synchronize_session=False)
         db.commit()
+        elapsed = time.monotonic() - t0
+        total_files += files
+        if elapsed >= _SLOW_DELETE_SECONDS:
+            log.warning(f"[delete-versions] versão id={vid} ({files} arquivo(s)) segurou o "
+                        f"banco por {elapsed:.1f}s")
+    return total_files
 
 
 def purge_trash(db, cutoff: datetime | None) -> tuple[int, int]:
