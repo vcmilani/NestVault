@@ -27,6 +27,10 @@
   .disk-card.crit::before{background:var(--red);transform:scaleX(1)}
   .disk-card.cache::before{background:var(--blue);transform:scaleX(1)}
 
+  .disk-card.total{margin-bottom:16px}
+  .disk-total-title{font-size:13px;color:var(--text);flex:1}
+  .disk-total-note{font-size:11px;color:var(--amber);line-height:1.5;margin-bottom:12px}
+
   .disk-header{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:18px;gap:12px}
   .disk-path{font-size:12px;color:var(--text);word-break:break-all;line-height:1.5;flex:1}
   .disk-badge{display:inline-block;padding:2px 8px;font-size:10px;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap}
@@ -270,6 +274,63 @@
     </div>`;
   }
 
+  // Soma dos volumes de backup. O cache SSD fica de fora (é passagem, não
+  // capacidade), e volume fora do ar vem zerado da API: não entra, só é avisado.
+  function _renderTotal(disks) {
+    const vols = disks.filter(d => !d.is_cache);
+    if (vols.length < 2) return '';
+    const on  = vols.filter(d => d.status !== 'degraded');
+    const off = vols.length - on.length;
+    const sum = k => on.reduce((acc, d) => acc + d[k], 0);
+    const total = sum('total_bytes'), used = sum('used_bytes');
+    const usedPct = total > 0 ? used / total * 100 : 0;
+    const barCls = usedPct >= 90 ? 'crit' : usedPct >= 75 ? 'warn' : 'ok';
+    const count = off ? `${on.length} de ${vols.length} discos` : `${vols.length} discos`;
+    const note = off ? `<div class="disk-total-note">${off === 1
+      ? '1 disco fora do ar não entra na soma.'
+      : off + ' discos fora do ar não entram na soma.'}</div>` : '';
+
+    return `
+      <div class="disk-card total ${barCls !== 'ok' ? barCls : ''}">
+        <div class="disk-header">
+          <div class="disk-total-title">Total dos discos</div>
+          <span class="disk-badge ${off ? 'warn' : barCls}">${count}</span>
+        </div>
+        ${note}
+        <div class="disk-stats">
+          <div class="disk-stat">
+            <div class="disk-stat-label">Total</div>
+            <div class="disk-stat-value">${fmtSize(total)}</div>
+          </div>
+          <div class="disk-stat">
+            <div class="disk-stat-label">Usado</div>
+            <div class="disk-stat-value used">${fmtSize(used)}</div>
+          </div>
+          <div class="disk-stat">
+            <div class="disk-stat-label">Livre</div>
+            <div class="disk-stat-value free">${fmtSize(sum('free_bytes'))}</div>
+          </div>
+        </div>
+        <div class="disk-bar-wrap">
+          <div class="disk-bar-fill ${barCls}" style="width:${usedPct.toFixed(1)}%"></div>
+        </div>
+        <div class="disk-bar-labels">
+          <span>${usedPct.toFixed(1)}% usado</span>
+          <span>${(total > 0 ? 100 - usedPct : 0).toFixed(1)}% livre</span>
+        </div>
+        <div class="disk-content-info">
+          <div class="disk-ci-item">
+            <span class="disk-ci-label">Arquivos (com réplicas)</span>
+            <span class="disk-ci-value">${sum('content_files').toLocaleString('pt-BR')}</span>
+          </div>
+          <div class="disk-ci-item">
+            <span class="disk-ci-label">Tamanho (com réplicas)</span>
+            <span class="disk-ci-value">${fmtSize(sum('content_bytes'))}</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
   function renderDisks(disks) {
     const container = document.getElementById('disksContainer');
     if (!disks.length) {
@@ -332,7 +393,7 @@
         </div>`;
     }).join('');
 
-    container.innerHTML = `<div class="disks-grid">${cards}</div>`;
+    container.innerHTML = `${_renderTotal(disks)}<div class="disks-grid">${cards}</div>`;
   }
 
   // Init — a própria carga inicial faz o auth-check (401 → login)
