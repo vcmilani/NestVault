@@ -52,3 +52,14 @@ def test_shared_helpers_live_in_app_js_only():
 def test_explorer_downloads_via_session_not_blob():
     text = (STATIC / "explorer.html").read_text(encoding="utf-8")
     assert "createObjectURL" not in text and "nvDownload(" in text
+
+
+def test_stats_charts_use_shared_tooltip():
+    """Os gráficos usam o tooltip próprio (data-tip), não o title nativo do
+    navegador, e o texto entra por textContent."""
+    text = (STATIC / "stats.html").read_text(encoding="utf-8")
+    assert 'data-tip="${esc(' in text
+    assert text.count("<title>") == 1  # só o da página, nenhum dentro de SVG
+    assert 'title="${esc(' not in text
+    tip_js = text[text.index("function showTipAt("):text.index("function syncTip(")]
+    assert "textContent" in tip_js and "innerHTML" not in tip_js

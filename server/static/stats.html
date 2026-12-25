@@ -84,8 +84,11 @@
   .diskhist-wrap{border:1px solid var(--border);background:var(--bg2);padding:16px 20px;margin-bottom:28px}
   .diskhist-svg{width:100%;height:140px;display:block;overflow:visible}
   .diskhist-line{fill:none;stroke:var(--chart-1,#3987e5);stroke-width:1.5}
-  .diskhist-point{fill:var(--chart-1,#3987e5);cursor:default}
-  .diskhist-point:hover{fill:var(--amber)}
+  .diskhist-point{fill:var(--chart-1,#3987e5)}
+  .diskhist-hit{fill:transparent}
+  .diskhist-guide{stroke:var(--text-dim);stroke-width:1;vector-effect:non-scaling-stroke;visibility:hidden}
+  .diskhist-day:hover .diskhist-guide{visibility:visible}
+  .diskhist-day:hover .diskhist-point{fill:var(--amber);r:4px}
   .diskhist-labels{display:flex;margin-top:6px}
   .diskhist-label{flex:1;min-width:0;font-size:8px;color:var(--text-mute);text-align:center;overflow:hidden;white-space:nowrap}
 
@@ -137,6 +140,13 @@
   .freed-legend{display:flex;gap:16px;margin-top:10px;font-size:10px;color:var(--text-dim);flex-wrap:wrap}
   .freed-legend span{display:flex;align-items:center;gap:5px}
   .freed-dot{width:10px;height:10px;border-radius:2px;flex-shrink:0}
+
+  /* Tooltip dos gráficos: um só elemento, alimentado por data-tip */
+  .chart-tip{position:fixed;left:0;top:0;z-index:50;pointer-events:none;max-width:min(320px,calc(100vw - 16px));padding:8px 12px;background:var(--bg3);border:1px solid var(--border2);box-shadow:0 4px 16px rgba(0,0,0,.35);color:var(--text);font-size:12px;line-height:1.6;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+  .chart-tip[hidden]{display:none}
+  .chart-tip div:first-child{font-weight:600}
+  .trend-col:hover,.changes-col:hover,.freed-col:hover{background:color-mix(in srgb,var(--text) 10%,transparent)}
+  .bcal-day[data-tip]:hover{border-color:var(--text-dim)}
 
   /* Dedup numbers */
   .dedup-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:1px;border:1px solid var(--border);background:var(--border);margin-bottom:28px}
@@ -420,6 +430,8 @@
   </div>
 </main>
 
+<div class="chart-tip" id="chartTip" hidden></div>
+
 <!-- Login overlay -->
 <div class="login-overlay" id="loginOverlay" style="display:none">
   <div class="login-box">
@@ -454,6 +466,50 @@
     return `há ${Math.floor(months/12)}a`;
   };
   const badge = (s, cls) => `<span class="badge badge-${esc(cls||s)}">${esc(s)}</span>`;
+
+  // ── Tooltip dos gráficos ──────────────────────────────────────────────────
+  // Qualquer elemento com data-tip mostra o quadro; a 1ª linha é o título.
+  const fmtInt = n => n.toLocaleString('pt-BR');
+  const tipDate = iso => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
+  const tipAttrs = (...lines) =>
+    `role="img" data-tip="${esc(lines.join('\n'))}" aria-label="${esc(lines.join(', '))}"`;
+
+  const _tipEl = document.getElementById('chartTip');
+  let _tipPos = null;  // última posição do ponteiro, para refazer após redesenhar
+
+  function hideTip() { _tipEl.hidden = true; _tipPos = null; }
+
+  function showTipAt(target, x, y) {
+    _tipPos = {x, y};
+    const src = target && target.closest ? target.closest('[data-tip]') : null;
+    if (!src) { _tipEl.hidden = true; return; }
+    _tipEl.replaceChildren(...src.dataset.tip.split('\n').map(line => {
+      const div = document.createElement('div');
+      div.textContent = line;
+      return div;
+    }));
+    _tipEl.hidden = false;
+    // Mede encostado no canto, para a borda da tela não espremer o quadro.
+    _tipEl.style.left = _tipEl.style.top = '0px';
+    const w = _tipEl.offsetWidth, h = _tipEl.offsetHeight, GAP = 14, EDGE = 8;
+    const vw = document.documentElement.clientWidth, vh = window.innerHeight;
+    const left = x + GAP + w > vw - EDGE ? x - GAP - w : x + GAP;
+    const top = y - GAP - h < EDGE ? y + GAP : y - GAP - h;
+    _tipEl.style.left = Math.max(EDGE, Math.min(left, vw - w - EDGE)) + 'px';
+    _tipEl.style.top = Math.max(EDGE, Math.min(top, vh - h - EDGE)) + 'px';
+  }
+
+  // Os gráficos são recriados a cada carga: reaplica o tooltip sob o ponteiro.
+  function syncTip() {
+    if (_tipPos) showTipAt(document.elementFromPoint(_tipPos.x, _tipPos.y), _tipPos.x, _tipPos.y);
+  }
+
+  for (const type of ['pointermove', 'pointerdown'])
+    document.addEventListener(type, e => showTipAt(e.target, e.clientX, e.clientY), {passive: true});
+  // No toque, pointerleave dispara ao levantar o dedo — ali o valor deve ficar.
+  document.documentElement.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') hideTip(); });
+  window.addEventListener('scroll', hideTip, {passive: true, capture: true});
+  window.addEventListener('blur', hideTip);
 
   const JOB_TYPE_LABELS = {
     'cleanup-by-date':       'Limpeza por data',
@@ -576,6 +632,7 @@
     renderMaintenance(data);
     renderCloud(data);
     if (typeof _updateOverflowHints === 'function') _updateOverflowHints();
+    syncTip();
   }
 
   // ── Replicação: estimativa ────────────────────────────────────────────────
@@ -610,7 +667,8 @@
       else fits = `<span class="repl-no">✗ faltam ${esc(fmtSize(o.shortfall_bytes))}</span>`;
       const vols = o.per_volume.map(v => {
         const used = v.used_pct_after == null ? 0 : Math.min(100, Math.max(0, v.used_pct_after));
-        return `<div class="repl-vol" title="${esc(v.path)}: recebe ${esc(fmtSize(v.receives))}, livre depois ${esc(fmtSize(Math.max(0, v.free_after)))}">
+        const tip = tipAttrs(v.path, `Uso depois: ${pct(v.used_pct_after)}`, `Recebe: ${fmtSize(v.receives)}`, `Livre depois: ${fmtSize(Math.max(0, v.free_after))}`);
+        return `<div class="repl-vol" ${tip}>
           <span style="min-width:60px">${esc(name(v.path))}</span>
           <div class="repl-bar ${v.shortfall ? 'no' : ''}"><div style="width:${used}%"></div></div>
           <span>${pct(v.used_pct_after)} · +${esc(fmtSize(v.receives))}</span></div>`;
@@ -637,6 +695,7 @@
         · calculado ${esc(fmtDate(d.computed_at))} <a href="#" id="replRefresh" style="color:var(--amber)">recalcular</a>
       </div>`;
     document.getElementById('replRefresh').onclick = e => { e.preventDefault(); loadReplication(true); };
+    syncTip();
   }
 
   function renderSummary(d) {
@@ -703,6 +762,9 @@
     const reclaimPct = Math.min(100, d.storage_reclaimable_bytes / total * 100);
     const firmPct = Math.min(100, firmUsed / total * 100);
 
+    const segTip = (name, bytes) => tipAttrs(name, fmtSize(bytes),
+      `${(bytes / total * 100).toLocaleString('pt-BR', {maximumFractionDigits: 1})}% do total`);
+
     el.innerHTML = `
       <div class="storage-wrap">
         <div class="storage-bar-header">
@@ -710,9 +772,9 @@
           <span>${d.storage_used_pct.toFixed(1)}% usado</span>
         </div>
         <div class="storage-bar-track">
-          <div class="storage-seg-used" style="width:${firmPct.toFixed(2)}%"></div>
-          <div class="storage-seg-reclaimable" style="width:${reclaimPct.toFixed(2)}%"></div>
-          <div class="storage-seg-free"></div>
+          <div class="storage-seg-used" ${segTip('Usado (sem o liberável)', firmUsed)} style="width:${firmPct.toFixed(2)}%"></div>
+          <div class="storage-seg-reclaimable" ${segTip('Liberável', d.storage_reclaimable_bytes)} style="width:${reclaimPct.toFixed(2)}%"></div>
+          <div class="storage-seg-free" ${segTip('Livre', d.storage_free_bytes)}></div>
         </div>
         <div class="storage-legend">
           <div class="legend-item"><div class="legend-dot" style="background:var(--chart-1,#3987e5)"></div>Usado</div>
@@ -750,10 +812,16 @@
 
     const points = coords.map(c => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
     const labelEvery = Math.max(1, Math.ceil(days.length / 16));
-    const dots = coords.map((c, i) => {
-      const dd = c.d.date.slice(8, 10), mm = c.d.date.slice(5, 7);
-      const tooltip = `${dd}/${mm}: ${c.d.used_pct.toFixed(1)}% (${fmtSize(c.d.used_bytes)} / ${fmtSize(c.d.total_bytes)})`;
-      return `<circle class="diskhist-point" cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="2.2"><title>${esc(tooltip)}</title></circle>`;
+    // Cada dia é uma faixa da altura toda: não precisa acertar o ponto.
+    const dots = coords.map(c => {
+      const x = c.x.toFixed(1);
+      const tip = tipAttrs(tipDate(c.d.date),
+        `${c.d.used_pct.toLocaleString('pt-BR', {minimumFractionDigits: 1, maximumFractionDigits: 1})}% usado`,
+        `${fmtSize(c.d.used_bytes)} de ${fmtSize(c.d.total_bytes)}`);
+      return `<g class="diskhist-day" ${tip}>
+        <rect class="diskhist-hit" x="${(c.x - step / 2).toFixed(1)}" y="0" width="${step.toFixed(1)}" height="${H}"/>
+        <line class="diskhist-guide" x1="${x}" y1="0" x2="${x}" y2="${H}"/>
+        <circle class="diskhist-point" cx="${x}" cy="${c.y.toFixed(1)}" r="2.2"/></g>`;
     }).join('');
     const labels = days.map((d, i) => {
       const txt = i % labelEvery === 0 || i === days.length - 1 ? `${d.date.slice(8, 10)}/${d.date.slice(5, 7)}` : '';
@@ -831,8 +899,9 @@
     const cols = days.map(d => {
       const hV = Math.max(2, Math.round((d.version_count / maxV) * 100));
       const hS = Math.max(d.total_size_bytes > 0 ? 2 : 0, Math.round((d.total_size_bytes / maxS) * 100));
-      const tooltip = `${d.date}\n${d.version_count} versão(ões)\n${fmtSize(d.total_size_bytes)}`;
-      return `<div class="trend-col" title="${esc(tooltip)}">
+      const tip = tipAttrs(tipDate(d.date),
+        `${fmtInt(d.version_count)} ${d.version_count === 1 ? 'versão' : 'versões'}`, fmtSize(d.total_size_bytes));
+      return `<div class="trend-col" ${tip}>
         <div class="trend-bar-s" style="height:${hS}%"></div>
         <div class="trend-bar-v" style="height:${hV}%"></div>
       </div>`;
@@ -906,8 +975,8 @@
       const bg = c > 0
         ? `background:color-mix(in srgb, var(--chart-1,#3987e5) ${Math.round(12 + 43 * c / Math.max(maxCount, 1))}%, var(--bg3))`
         : '';
-      const tip = `${key}${isToday ? ' (hoje)' : ''}\n${c} backup${c === 1 ? '' : 's'}`;
-      cells += `<div class="${cls}" style="${bg}" title="${esc(tip)}">
+      const tip = isFuture ? '' : tipAttrs(tipDate(key) + (isToday ? ' (hoje)' : ''), `${fmtInt(c)} backup${c === 1 ? '' : 's'}`);
+      cells += `<div class="${cls}" style="${bg}" ${tip}>
         <div class="bcal-num">${d}</div>
         <div class="bcal-count${c ? '' : ' zero'}">${isFuture ? '' : c}</div>
       </div>`;
@@ -930,6 +999,7 @@
           <span>Cada dia mostra quantas versões de backup concluídas, criadas naquele dia, ainda existem (fora da lixeira). Pastas do servidor não entram.</span>
         </div>
       </div>`;
+    syncTip();
   }
 
   function renderChanges(days) {
@@ -954,8 +1024,9 @@
         .filter(([key]) => d[key] > 0)
         .map(([key, cls]) => `<div class="changes-seg ${cls}" style="flex:${d[key]} 0 0"></div>`)
         .join('');
-      const tooltip = `${d.date}\n+${d.added} adicionados\n~${d.modified} modificados\n-${d.removed} removidos`;
-      return `<div class="changes-col" title="${esc(tooltip)}">
+      const tip = tipAttrs(tipDate(d.date), `Adicionados: ${fmtInt(d.added)}`,
+        `Modificados: ${fmtInt(d.modified)}`, `Removidos: ${fmtInt(d.removed)}`);
+      return `<div class="changes-col" ${tip}>
         <div class="changes-stack" style="height:${heightPct}%">${segs}</div>
       </div>`;
     }).join('');
@@ -986,10 +1057,9 @@
 
     const cols = days.map(d => {
       const heightPct = d.bytes_freed > 0 ? Math.max(2, Math.round(d.bytes_freed / maxBytes * 100)) : 0;
-      const dm = d.date.slice(8,10) + '/' + d.date.slice(5,7);
-      const tooltip = `${dm}: ${d.bytes_freed > 0 ? fmtSize(d.bytes_freed) : 'nada liberado'}`;
+      const tip = tipAttrs(tipDate(d.date), d.bytes_freed > 0 ? `${fmtSize(d.bytes_freed)} liberados` : 'Nada liberado');
       const bar = heightPct > 0 ? `<div class="freed-bar" style="height:${heightPct}%"></div>` : '';
-      return `<div class="freed-col" title="${esc(tooltip)}">${bar}</div>`;
+      return `<div class="freed-col" ${tip}>${bar}</div>`;
     }).join('');
 
     const labelRow = days.map((d, i) =>
