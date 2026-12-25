@@ -4,6 +4,13 @@ Histórico de versões do NestVault. Veja o [README](README.md) para instalaçã
 
 ---
 
+**v10.6.3** — valores legíveis nos gráficos do **Stats** e total dos discos.
+
+- **Tooltip próprio.** Os gráficos usavam o tooltip do navegador, pequeno, demorado e sem suporte a toque. Agora o valor aparece na hora, num quadro que segue o cursor e o tema da página. No celular, basta tocar. O quadro continua aberto quando a página atualiza os dados.
+- **Área maior.** Na ocupação de disco, cada dia responde na altura toda do gráfico, sem precisar acertar o ponto.
+- **Barra de armazenamento.** Cada parte (usado, liberável e livre) mostra o tamanho e a % do total.
+- **Total dos discos.** A página Discos ganhou um card com a soma dos volumes de backup: total, usado, livre e conteúdo. O cache SSD fica de fora, e discos fora do ar são avisados no card em vez de somados.
+
 **v10.6.2** — apagar versões não trava mais o banco **SQLite**.
 
 - **Uma transação por versão.** A limpeza noturna e as limpezas por data e por quantidade apagavam 50 versões por transação. O auto-cleanup e a exclusão de um backup apagavam tudo numa só. O SQLite tem um escritor por vez, então uploads e jobs esperavam o lote inteiro e podiam falhar com `database is locked`. Agora cada versão é uma transação, com uma pausa de 100 ms entre elas para os outros escritores entrarem. Num teste com 1 milhão de linhas, a maior espera de outro escritor caiu de 3,8 s para 0,2 s. A exclusão em si demora mais.
