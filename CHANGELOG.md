@@ -4,11 +4,12 @@ Histórico de versões do NestVault. Veja o [README](README.md) para instalaçã
 
 ---
 
-**v10.6.3** — valores legíveis nos gráficos do **Stats**.
+**v10.6.3** — valores legíveis nos gráficos do **Stats** e total dos discos.
 
 - **Tooltip próprio.** Os gráficos usavam o tooltip do navegador, pequeno, demorado e sem suporte a toque. Agora o valor aparece na hora, num quadro que segue o cursor e o tema da página. No celular, basta tocar. O quadro continua aberto quando a página atualiza os dados.
 - **Área maior.** Na ocupação de disco, cada dia responde na altura toda do gráfico, sem precisar acertar o ponto.
 - **Barra de armazenamento.** Cada parte (usado, liberável e livre) mostra o tamanho e a % do total.
+- **Total dos discos.** A página Discos ganhou um card com a soma dos volumes de backup: total, usado, livre e conteúdo. O cache SSD fica de fora, e discos fora do ar são avisados no card em vez de somados.
 
 **v10.6.2** — apagar versões não trava mais o banco **SQLite**.
 
