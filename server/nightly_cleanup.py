@@ -638,7 +638,7 @@ def run_nightly_cleanup() -> None:
     mj = MaintenanceJob(
         job_type="nightly-cleanup",
         status="running",
-        summary="Iniciando limpeza noturna...",
+        summary="Iniciando faxina do sistema...",
     )
     db.add(mj)
     db.commit()

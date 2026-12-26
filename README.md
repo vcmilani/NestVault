@@ -1,4 +1,4 @@
-# 🗄️ NestVault  `v10.6.3`
+# 🗄️ NestVault  `v10.6.4`
 
 Sistema de backup com **versionamento**, **deduplicação de conteúdo** e **backup por usuário** — cada conta só cria, lista e restaura seus próprios backups.
 
@@ -27,7 +27,7 @@ NestVault/
 │   ├── stale_alerts.py          ← Alerta de backup atrasado por label (v10.2)
 │   ├── smart.py                 ← Leitura SMART dos discos e alertas (v10.2)
 │   ├── quota.py                 ← Cota de armazenamento por usuário (v10.2)
-│   ├── nightly_cleanup.py       ← Limpeza noturna automática (v5.2)
+│   ├── nightly_cleanup.py       ← Faxina do sistema, automática (v5.2)
 │   ├── cache_state.py           ← Cache de estado para polling de atividade
 │   ├── cloud/                   ← Módulo de cloud backup via rclone (v7.0)
 │   │   ├── rclone_runner.py     ← Lógica de execução via rclone
@@ -373,7 +373,7 @@ Os parâmetros marcados com **↻** só passam a valer depois de reiniciar o ser
 | `replication_factor` | int | `1` | | `1` = sem replicação; `2` = espelha em 2 volumes; `0` = todos os volumes saudáveis |
 | `fallback_threshold_gb` | float | `10.0` | | Piso de espaço livre por disco antes de passar para o próximo da lista |
 | `require_mount` | bool | `false` | ↻ | Trata como fora do ar o volume que está no mesmo sistema de arquivos de `/` ou do SSD cache, como um disco LUKS ainda travado depois de uma queda de energia, e nunca cria o diretório dele. Ligue quando cada volume é um disco montado |
-| `trash_retention_days` | int | `14` | | Quantos dias as exclusões de usuários comuns ficam na [lixeira](#lixeira) antes de a limpeza noturna apagá-las (1–365) |
+| `trash_retention_days` | int | `14` | | Quantos dias as exclusões de usuários comuns ficam na [lixeira](#lixeira) antes de a faxina do sistema apagá-las (1–365) |
 | `max_upload_gb` | int | `0` | | Teto por upload: um arquivo maior é recusado (`413`) antes de ocupar disco. `0` = sem teto global; o espaço livre do volume e a cota do usuário continuam valendo |
 | `encryption_enabled` | bool | `false` | ↻ | Criptografia AES-256-GCM em repouso. Omitir se o disco já é criptografado (LUKS, ZFS, FileVault) |
 | `encryption_key` | str 🔒 | `""` | ↻ | 32 bytes em Base64. Obrigatória quando `encryption_enabled` é `true` |
@@ -410,7 +410,7 @@ Os jobs **rclone** usam o cache do mesmo jeito *(v10.6)*. Se nenhum HDD estiver 
 |---|---|---|:-:|---|
 | `url` | str 🔒 | `""` | ↻ | DSN do PostgreSQL (`postgresql://user:pass@host/db`). Vazio = SQLite |
 | `path` | str | `"./backup.db"` | ↻ | Arquivo do SQLite, usado quando `url` está vazio |
-| `vacuum_weekday` | int | `6` | | Só SQLite: dia da semana em que a limpeza noturna termina com `VACUUM` (0 = segunda … 6 = domingo). O `VACUUM` trava as escritas enquanto compacta o arquivo |
+| `vacuum_weekday` | int | `6` | | Só SQLite: dia da semana em que a faxina do sistema termina com `VACUUM` (0 = segunda … 6 = domingo). O `VACUUM` trava as escritas enquanto compacta o arquivo |
 
 **`db_backup`** — backup automático do próprio banco
 
@@ -1175,7 +1175,7 @@ pytest tests/ --cov=server --cov-report=term-missing
 | `test_replication.py` | `/maintenance/rereplicate` e `/maintenance/reconcile-replication` — sub-replicação e sobre-replicação |
 | `test_disks.py` | `GET /storage/disks` — status de volumes, contagem de cópias físicas por volume |
 | `test_cloud_drive.py` *(v10.0)* | `/cloud`: raiz por usuário, prefixo comum, pastas/paginação, versões e histórico, busca, lixeira, cookie de sessão (adulterado, chave rotacionada), Range em arquivo plano e cifrado, HTML servido como texto |
-| `test_cloud_server_drive.py` *(v10.1)* | Pastas do servidor: criar, upload (e substituição), pastas vazias, mover/renomear com colisão, lixeira (restaurar, excluir de vez, vencimento na limpeza noturna), copiar de backup sem conteúdo novo, backup somente leitura, cliente e limpezas recusando a pasta, escrita só com header e só pelo dono |
+| `test_cloud_server_drive.py` *(v10.1)* | Pastas do servidor: criar, upload (e substituição), pastas vazias, mover/renomear com colisão, lixeira (restaurar, excluir de vez, vencimento na faxina do sistema), copiar de backup sem conteúdo novo, backup somente leitura, cliente e limpezas recusando a pasta, escrita só com header e só pelo dono |
 | `test_cloud_zip.py` *(v10.1)* | Download em .zip: estrutura de pastas, seleção aninhada, raiz inteira, nomes repetidos, conteúdo cifrado, arquivo sem cópia legível, nome do zip, `dry_run`, cookie de sessão e isolamento entre usuários |
 | `test_stale_alerts.py` *(v10.2)* | Backup atrasado: um alerta por episódio, aviso de "voltou", tolerância, label sem versão conta da criação, lixeira/pasta do servidor/sem intervalo ignorados, rename leva o intervalo, posse |
 | `test_smart.py` *(v10.2)* | SMART: parse ATA/NVMe, partição → disco, overrides, detecção de piora (temperatura só na subida), gravação e alerta, retentativa com `-d sat`, volume indisponível, endpoints só admin |
@@ -1513,7 +1513,7 @@ Na primeira visita, o browser pedirá a API Key — salva no `localStorage`. Par
 Backups são **somente leitura** (🔒): quem escreve neles é o cliente, a cada rodada, e uma edição feita no servidor seria desfeita no próximo backup. Para organizar arquivos pelo navegador existem as **pastas do servidor**, na seção de cima da raiz do Cloud (**＋ Nova pasta do servidor**):
 
 - Abrem em leitura, como o resto. **✎ Editar** liga a edição na hora (a escolha fica salva por pasta, no navegador): seleção, **↑ Enviar arquivos** / **↑ Enviar pasta** (ou arrastar do computador), **＋ Pasta**, **⇢ Mover para…** (ou arrastar para uma pasta ou para o caminho no topo), **✎ Renomear**, **⧉ Copiar para…** e **🗑 Excluir**
-- Excluir manda para a **♻ Lixeira** da pasta, que restaura o item no lugar original; o que passa de `storage.trash_retention_days` é apagado pela limpeza noturna. Enviar um arquivo com o mesmo nome substitui o atual, e o anterior vai para a lixeira
+- Excluir manda para a **♻ Lixeira** da pasta, que restaura o item no lugar original; o que passa de `storage.trash_retention_days` é apagado pela faxina do sistema. Enviar um arquivo com o mesmo nome substitui o atual, e o anterior vai para a lixeira
 - Num backup, **☐ Selecionar** → **⧉ Copiar para pasta do servidor…** leva arquivos e pastas (da versão aberta) para uma pasta do servidor. A cópia **não ocupa espaço**: aponta para o mesmo conteúdo, deduplicado
 - O upload passa pelo mesmo caminho de gravação do cliente (cache SSD, dedup, réplicas e criptografia). Mover e renomear só mudam o caminho no banco — nenhum byte é copiado
 - Uma pasta do servidor não recebe backup de cliente (`409`) e fica fora da retenção e das limpezas de versões. As fotos dela entram em `/photos` como as de qualquer backup
@@ -1936,12 +1936,12 @@ A chave de API de cada usuário mora na máquina cliente. Se essa máquina for c
 
 - `DELETE /backups/{label}`, `DELETE /backups/{label}/versions/{key}` e `POST /backups/{label}/cleanup` movem os itens para a lixeira. Para o cliente eles somem na hora: saem das listagens, respondem `404` e não podem ser baixados.
 - O admin lista e restaura em **Manutenção → Lixeira** (`GET /maintenance/trash`, `POST /maintenance/trash/restore`). A restauração devolve cada versão ao status que tinha.
-- A limpeza noturna apaga de vez o que passou de `storage.trash_retention_days` (padrão: 14 dias). Os arquivos físicos só são liberados quando nenhuma outra versão os usa. O admin também pode esvaziar a lixeira na hora.
+- A faxina do sistema apaga de vez o que passou de `storage.trash_retention_days` (padrão: 14 dias). Os arquivos físicos só são liberados quando nenhuma outra versão os usa. O admin também pode esvaziar a lixeira na hora.
 - Criar de novo um backup com o mesmo label reativa o label vazio. As versões antigas continuam na lixeira até o prazo.
 - Exclusões feitas pelo **admin** continuam imediatas.
-- Uma versão já finalizada (`done`/`failed`) não pode mais trocar de status: `PATCH` com outro status responde `409`, e repetir o mesmo status é idempotente. Antes, marcar uma versão `done` antiga como `failed` fazia a limpeza noturna apagá-la, o que contornava a lixeira.
+- Uma versão já finalizada (`done`/`failed`) não pode mais trocar de status: `PATCH` com outro status responde `409`, e repetir o mesmo status é idempotente. Antes, marcar uma versão `done` antiga como `failed` fazia a faxina do sistema apagá-la, o que contornava a lixeira.
 
-As respostas continuam com `"status": "deleted"`, para não quebrar clientes antigos, e ganham `"trashed": true` e `"purge_after"` (data a partir da qual a limpeza noturna pode apagar o item).
+As respostas continuam com `"status": "deleted"`, para não quebrar clientes antigos, e ganham `"trashed": true` e `"purge_after"` (data a partir da qual a faxina do sistema pode apagar o item).
 
 ---
 
@@ -1978,7 +1978,7 @@ As respostas continuam com `"status": "deleted"`, para não quebrar clientes ant
 | `POST` | `/users` | Cria usuário — retorna a API key gerada **uma única vez** |
 | `GET` | `/users` | Lista usuários (sem expor as chaves) |
 | `PATCH` | `/users/{id}` | Ativa/desativa o acesso (`is_active`), com o histórico de backups preservado, e/ou troca o papel (`role`: `admin` \| `user`, *v10.0*). Os dois campos são opcionais. O admin não pode desativar a própria conta nem mudar o próprio papel (`409`) |
-| `DELETE` | `/users/{id}` | Exclui o usuário e as chaves de cliente dele *(v10.0)*. Retorna `409` se ele ainda for dono de algum backup ativo (reatribua antes com `PATCH /backups/{label}/owner`) ou se for a própria conta. Backups dele que já estão na lixeira ficam sem dono até a limpeza noturna |
+| `DELETE` | `/users/{id}` | Exclui o usuário e as chaves de cliente dele *(v10.0)*. Retorna `409` se ele ainda for dono de algum backup ativo (reatribua antes com `PATCH /backups/{label}/owner`) ou se for a própria conta. Backups dele que já estão na lixeira ficam sem dono até a faxina do sistema |
 | `POST` | `/users/{id}/rotate-key` | Gera nova chave para o usuário e invalida a anterior — retorna a nova chave **uma única vez** |
 | `PATCH` | `/backups/{label}/owner` | Reatribui o dono de um backup (`owner_user_id`) |
 | `GET` | `/users/{id}/keys` | Lista as chaves de cliente do usuário (nome, criação, último uso) *(v10.0)* |

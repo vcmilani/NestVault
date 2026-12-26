@@ -129,7 +129,7 @@ SCHEMA: list[Field] = [
     Field("storage.trash_retention_days", None, "int", 14,
           "Prazo da lixeira (dias)",
           "Exclusões feitas por usuários comuns ficam na lixeira por este prazo e podem ser "
-          "restauradas pelo admin; depois a limpeza noturna apaga de vez.",
+          "restauradas pelo admin; depois a faxina do sistema apaga de vez.",
           min=1, max=365),
     Field("storage.max_upload_gb", None, "int", 0,
           "Tamanho máximo por upload (GB)",
@@ -191,7 +191,7 @@ SCHEMA: list[Field] = [
           requires_restart=True, min=1),
     Field("database.vacuum_weekday", None, "int", 6,
           "Dia do VACUUM semanal",
-          "Só SQLite. Dia da semana em que a limpeza noturna (00:00) termina com VACUUM: "
+          "Só SQLite. Dia da semana em que a faxina do sistema (00:00) termina com VACUUM: "
           "0 = segunda … 6 = domingo. O VACUUM trava as escritas no banco enquanto "
           "compacta o arquivo, por isso roda só uma vez por semana.",
           min=0, max=6),

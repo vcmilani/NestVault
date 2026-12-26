@@ -1,5 +1,5 @@
 """
-NestVault  v10.6.3
+NestVault  v10.6.4
 Cada execucao de backup cria uma nova versao dentro do label.
 Conteudo identico e armazenado uma unica vez no servidor (deduplicacao por sha256).
 
@@ -67,7 +67,7 @@ Changelog (cliente — histórico completo do sistema no README):
         reconciliação de replicação (reconcile-replication).
 """
 
-VERSION = "v10.6.3"
+VERSION = "v10.6.4"
 
 import os, re, sys, hashlib, argparse, base64, json, socket, threading, time
 from fnmatch import fnmatch
@@ -1200,7 +1200,7 @@ def backup_directory(
         try:
             _with_retries(lambda: finish_version(server, label, version_key, status), "finish")
         except requests.RequestException as e:
-            _err(f"Nao foi possivel fechar a versao ({e}) — ela fica 'running' ate a limpeza noturna")
+            _err(f"Nao foi possivel fechar a versao ({e}) — ela fica 'running' ate a faxina do sistema")
             with lock:
                 stats["errors"] += 1
 

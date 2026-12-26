@@ -204,19 +204,19 @@
 
   <div class="ops-grid">
 
-    <!-- Limpeza Noturna -->
+    <!-- Faxina do sistema -->
     <div class="op-card risk-medium" style="animation-delay:0s">
       <div class="op-header">
         <div class="op-title-wrap">
           <span class="op-icon">↺</span>
           <div>
-            <div class="op-name">Limpeza Noturna</div>
+            <div class="op-name">Faxina do sistema</div>
             <div class="op-endpoint">POST /maintenance/nightly-cleanup</div>
           </div>
         </div>
         <span class="risk-badge medium">Médio risco</span>
       </div>
-      <div class="op-desc">Aplica a política de retenção progressiva em todas as versões: últimas 24h tudo é preservado; entre 1 dia e 1 mês, 1 versão <em>done</em> por dia; entre 1 e 6 meses, 1 por semana; acima de 6 meses, 1 por mês. Versões <em>failed/incomplete</em> são removidas assim que existir uma versão <em>done</em> mais recente (criada depois delas); a falha mais recente do label, sem nenhuma <em>done</em> posterior, é preservada. Em seguida, remove versões <em>done</em> com conteúdo idêntico à anterior (mantendo a primeira de cada bloco igual e sempre a última versão do label). Executa automaticamente à meia-noite — use este botão para acionar manualmente.</div>
+      <div class="op-desc">Aplica a política de retenção progressiva em todas as versões: últimas 24h tudo é preservado; entre 1 dia e 1 mês, 1 versão <em>done</em> por dia; entre 1 e 6 meses, 1 por semana; acima de 6 meses, 1 por mês. Versões <em>failed/incomplete</em> são removidas assim que existir uma versão <em>done</em> mais recente (criada depois delas); a falha mais recente do label, sem nenhuma <em>done</em> posterior, é preservada. Em seguida, remove versões <em>done</em> com conteúdo idêntico à anterior (mantendo a primeira de cada bloco igual e sempre a última versão do label). Também esvazia a lixeira vencida, remove arquivos órfãos e temporários, ajusta as réplicas do Cloud e verifica a integridade das últimas versões; no SQLite, compacta o banco (<em>VACUUM</em>) uma vez por semana. Executa automaticamente à meia-noite — use este botão para acionar manualmente.</div>
       <div class="op-footer">
         <button class="run-btn" id="btn-nightly" onclick="runOp('nightly')">▶ Executar agora</button>
         <div class="op-result" id="result-nightly"></div>
@@ -549,7 +549,7 @@
         </div>
         <span class="risk-badge medium">Médio risco</span>
       </div>
-      <div class="op-desc">Labels e versões excluídos por <strong>usuários comuns</strong> (CLI, app ou cleanup) não são apagados na hora: ficam aqui pelo prazo de <code>storage.trash_retention_days</code> e somem para o cliente. <strong>Restaurar</strong> devolve tudo como estava; depois do prazo a limpeza noturna apaga de vez. Protege o histórico se a chave de uma máquina cliente for comprometida. Exclusões feitas pelo admin continuam imediatas.</div>
+      <div class="op-desc">Labels e versões excluídos por <strong>usuários comuns</strong> (CLI, app ou cleanup) não são apagados na hora: ficam aqui pelo prazo de <code>storage.trash_retention_days</code> e somem para o cliente. <strong>Restaurar</strong> devolve tudo como estava; depois do prazo a faxina do sistema apaga de vez. Protege o histórico se a chave de uma máquina cliente for comprometida. Exclusões feitas pelo admin continuam imediatas.</div>
       <div class="op-footer">
         <button class="run-btn" id="btn-trash" onclick="loadTrash()">▶ Listar</button>
         <button class="run-btn danger" id="btn-trash-purge" onclick="purgeTrash()" disabled>✕ Esvaziar</button>

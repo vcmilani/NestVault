@@ -4,6 +4,10 @@ Histórico de versões do NestVault. Veja o [README](README.md) para instalaçã
 
 ---
 
+**v10.6.4** — a rotina da meia-noite ganhou um nome novo.
+
+- **"Limpeza Noturna" agora se chama "Faxina do sistema".** O nome antigo descrevia só parte da rotina, que também ajusta réplicas do Cloud, verifica a integridade e compacta o banco, e pode ser executada a qualquer hora pela tela **Manutenção**. A descrição do card passa a citar essas etapas. Muda só o texto: o horário, o endpoint `POST /maintenance/nightly-cleanup` e o tipo de job `nightly-cleanup` continuam os mesmos.
+
 **v10.6.3** — valores legíveis nos gráficos do **Stats** e total dos discos.
 
 - **Tooltip próprio.** Os gráficos usavam o tooltip do navegador, pequeno, demorado e sem suporte a toque. Agora o valor aparece na hora, num quadro que segue o cursor e o tema da página. No celular, basta tocar. O quadro continua aberto quando a página atualiza os dados.
