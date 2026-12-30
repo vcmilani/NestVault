@@ -33,6 +33,7 @@ unicode/acentuados falha em vários backends ('directory not found'); a listagem
 usa as entradas reais devolvidas pelo servidor.
 """
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -856,6 +857,10 @@ def _parse_rclone_errors(stderr: str) -> dict[str, str]:
     return reasons
 
 
+_LOCAL_DISK_ERROR_RE = re.compile(
+    r"input/output error|read-only file system|no such device", re.IGNORECASE)
+
+
 async def _download_batch(
     queue: asyncio.Queue,
     batch: list[RcloneFileEntry],
@@ -878,7 +883,8 @@ async def _download_batch(
     # move do staging para o tmp é um rename. É também o que mantém um lote longe
     # de um disco fora do ar.
     write_dir = ssd if ssd is not None else volume
-    staging = Path(tempfile.mkdtemp(dir=write_dir, prefix="_rclone_stage_"))
+    with storage.watch_io():
+        staging = Path(tempfile.mkdtemp(dir=write_dir, prefix="_rclone_stage_"))
     ff_path = Path(f"{staging}.files")
     batch_bytes = sum(e.size for e in batch)
     log.info(
@@ -908,6 +914,9 @@ async def _download_batch(
             # Falha parcial é possível: o rclone pode ter copiado alguns
             # arquivos antes do erro. Seguimos e tratamos os ausentes abaixo.
             log.warning(f"[rclone-runner] rclone copy do lote retornou {rc}: {err}")
+            # Quem grava aqui é o rclone, então a falha do disco chega como texto.
+            if _LOCAL_DISK_ERROR_RE.search(err):
+                storage.note_io_error(OSError(errno.EIO, "rclone copy"))
 
         reasons = _parse_rclone_errors(err) if rc != 0 else {}
         for entry in batch:
@@ -927,10 +936,11 @@ async def _download_batch(
                 continue
             # Move para arquivo plano no volume (rename barato, mesmo FS) e
             # libera o staging logo em seguida.
-            _fd, _tmp = tempfile.mkstemp(dir=write_dir, prefix="_rclone_tmp_")
-            os.close(_fd)
-            tmp_path = Path(_tmp)
-            shutil.move(str(staged), str(tmp_path))
+            with storage.watch_io():
+                _fd, _tmp = tempfile.mkstemp(dir=write_dir, prefix="_rclone_tmp_")
+                os.close(_fd)
+                tmp_path = Path(_tmp)
+                shutil.move(str(staged), str(tmp_path))
             try:
                 sha256, size = await asyncio.to_thread(_hash_file, tmp_path)
             except Exception as e:

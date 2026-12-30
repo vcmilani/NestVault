@@ -1,4 +1,4 @@
-# 🗄️ NestVault  `v10.6.4`
+# 🗄️ NestVault  `v10.7.0`
 
 Sistema de backup com **versionamento**, **deduplicação de conteúdo** e **backup por usuário** — cada conta só cria, lista e restaura seus próprios backups.
 
@@ -25,6 +25,7 @@ NestVault/
 │   ├── daily_digest.py          ← Resumo diário via Telegram (v4.5)
 │   ├── notify.py                ← Envio de alertas pelo bot do Telegram (v10.2)
 │   ├── stale_alerts.py          ← Alerta de backup atrasado por label (v10.2)
+│   ├── volume_alerts.py         ← Alerta de disco inacessível (v10.7)
 │   ├── smart.py                 ← Leitura SMART dos discos e alertas (v10.2)
 │   ├── quota.py                 ← Cota de armazenamento por usuário (v10.2)
 │   ├── nightly_cleanup.py       ← Faxina do sistema, automática (v5.2)
@@ -372,7 +373,7 @@ Os parâmetros marcados com **↻** só passam a valer depois de reiniciar o ser
 | `dirs` | lista | `["./storage"]` | ↻ | Volumes em ordem de prioridade. Um único diretório também é válido |
 | `replication_factor` | int | `1` | | `1` = sem replicação; `2` = espelha em 2 volumes; `0` = todos os volumes saudáveis |
 | `fallback_threshold_gb` | float | `10.0` | | Piso de espaço livre por disco antes de passar para o próximo da lista |
-| `require_mount` | bool | `false` | ↻ | Trata como fora do ar o volume que está no mesmo sistema de arquivos de `/` ou do SSD cache, como um disco LUKS ainda travado depois de uma queda de energia, e nunca cria o diretório dele. Ligue quando cada volume é um disco montado |
+| `require_mount` | bool | `false` | ↻ | Trata como fora do ar o volume que está no mesmo sistema de arquivos de `/` ou do SSD cache, como um disco LUKS ainda travado depois de uma queda de energia, e nunca cria o diretório dele. Ligue quando cada volume é um disco montado, principalmente USB: sem isto, um disco desmontado vira uma pasta comum no disco do sistema |
 | `trash_retention_days` | int | `14` | | Quantos dias as exclusões de usuários comuns ficam na [lixeira](#lixeira) antes de a faxina do sistema apagá-las (1–365) |
 | `max_upload_gb` | int | `0` | | Teto por upload: um arquivo maior é recusado (`413`) antes de ocupar disco. `0` = sem teto global; o espaço livre do volume e a cota do usuário continuam valendo |
 | `encryption_enabled` | bool | `false` | ↻ | Criptografia AES-256-GCM em repouso. Omitir se o disco já é criptografado (LUKS, ZFS, FileVault) |
@@ -1178,6 +1179,8 @@ pytest tests/ --cov=server --cov-report=term-missing
 | `test_cloud_server_drive.py` *(v10.1)* | Pastas do servidor: criar, upload (e substituição), pastas vazias, mover/renomear com colisão, lixeira (restaurar, excluir de vez, vencimento na faxina do sistema), copiar de backup sem conteúdo novo, backup somente leitura, cliente e limpezas recusando a pasta, escrita só com header e só pelo dono |
 | `test_cloud_zip.py` *(v10.1)* | Download em .zip: estrutura de pastas, seleção aninhada, raiz inteira, nomes repetidos, conteúdo cifrado, arquivo sem cópia legível, nome do zip, `dry_run`, cookie de sessão e isolamento entre usuários |
 | `test_stale_alerts.py` *(v10.2)* | Backup atrasado: um alerta por episódio, aviso de "voltou", tolerância, label sem versão conta da criação, lixeira/pasta do servidor/sem intervalo ignorados, rename leva o intervalo, posse |
+| `test_notify_queue.py` *(v10.7)* | Fila do Telegram: sem rede entra na fila, envio em ordem com a hora original, reinício, limite, mensagem recusada não prende as outras, falha no meio mantém o resto |
+| `test_volume_alerts.py` *(v10.7)* | Disco inacessível: espaço total 0, erro de E/S na cópia, teste de gravação, disco sumido do sysfs (LUKS incluído), disco travado, pasta vazia após `umount`, um aviso por queda, reenvio e aviso de volta |
 | `test_smart.py` *(v10.2)* | SMART: parse ATA/NVMe, partição → disco, overrides, detecção de piora (temperatura só na subida), gravação e alerta, retentativa com `-d sat`, volume indisponível, endpoints só admin |
 | `test_quota.py` *(v10.2)* | Cota: uso por sha256 distinto, 507 em conteúdo novo, registro do que já é seu passa, versão bloqueada na cota, aviso único, cota nula, conteúdo de outra conta conta, upload do drive, `/users` e `/cloud/me` |
 | `test_cloud_replication.py` *(v10.3)* | Replicação do Cloud: upload, cópia de backup e dedup sobem para o fator do Cloud; `0` e "nunca abaixo do storage"; lixeira/substituição/purge com o conteúdo num backup voltam ao fator do storage; só no Cloud mantém até o purge; volume degraded adia; pasta inteira na lixeira; reconcile/rereplicate respeitam o alvo de cada arquivo; job ao trocar o fator; usado/disponível no `/cloud/me` |
@@ -1472,6 +1475,8 @@ Na primeira visita, o browser pedirá a API Key — salva no `localStorage`. Par
 - **Espaço liberável** — quanto seria recuperado apagando versões antigas (mantendo 1 por label) *(v2.7)*
 - **Tabela de backups** — clique em um label para expandir as versões; coluna **Usuário** mostra o dono de cada backup *(v7.9)*
 - **Alerta de backup atrasado** *(v10.2)* — ao expandir um label, **⏰ Alertar após N h sem backup** define a cadência esperada (`PUT /backups/{label}/alert`; vazio desliga). Passou do prazo mais `alerts.stale_grace_pct`, chega um aviso no Telegram e o label ganha o selo **⏰ atrasado**; quando o backup volta, um segundo aviso fecha o episódio
+- **Fila do Telegram** *(v10.7)* — sem conexão, as mensagens (alertas e resumo diário) ficam em `telegram_queue.json`, ao lado do `config.json`, e saem em ordem quando a rede volta, com a hora original. A fila sobrevive a reinícios e guarda até 200 mensagens
+- **Alerta de disco inacessível** *(v10.7)* — quando um disco cai (USB sem energia, por exemplo) ou uma cópia falha por erro de E/S, chega um aviso no Telegram, e outro quando ele volta. Enquanto isso o disco fica fora de uso. O servidor não remonta discos: se ele não voltar sozinho, use `umount -l` e `mount`, ou reinicie. Usa o bot de `digest.telegram_bot_token`
 - **Saúde dos discos** *(v10.2)* — em `/disks`, cada disco mostra o SMART: estado, temperatura com curva de 30 dias, horas ligado e setores realocados, pendentes e incorrigíveis. **🩺 Ler SMART agora** força uma leitura. Ver [`smart`](#referência-dos-parâmetros)
 - **Cota por usuário** *(v10.2)* — em `/manage-users`, o card **Cota de armazenamento** e a coluna **Uso / cota**. O uso soma os arquivos distintos do usuário (dedup incluída). Na cota, versões e arquivos novos recebem `507` e o backup do CLI para com "Cota excedida"
 - **Versões** — clique em uma versão para ver os arquivos

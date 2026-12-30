@@ -4,6 +4,16 @@ Histórico de versões do NestVault. Veja o [README](README.md) para instalaçã
 
 ---
 
+**v10.7.0** — aviso no Telegram quando um disco de backup fica inacessível.
+
+Um disco USB que perde a energia continua montado no Linux, com espaço 0, mesmo depois que a energia volta. O servidor o tratava como saudável, seguia tentando gravar nele e só registrava o erro no log.
+
+- **Aviso de queda e de volta.** Chega uma mensagem quando o disco cai e outra quando ele volta. Discos que caem juntos saem na mesma mensagem. Usa o bot já configurado para o digest.
+- **Mensagens não se perdem sem rede.** A queda de energia que derruba os discos costuma derrubar o roteador. Agora toda mensagem do Telegram (alertas e resumo diário) que não sai por falta de conexão fica numa fila, e o servidor tenta de novo a cada 30 s. Quando a rede volta, todas são enviadas em ordem, com a hora em que foram geradas. A fila fica em `telegram_queue.json`, ao lado do `config.json`, sobrevive a reinícios e guarda até 200 mensagens.
+- **Detecção.** A cada minuto o servidor confere se o disco responde, se tem espaço total maior que 0 e, no Linux, se o dispositivo ainda existe, inclusive por baixo do LUKS. Quando uma cópia falha por erro de E/S, todos os discos passam por um teste de gravação em poucos segundos. Discos saudáveis não são gravados na checagem periódica, para poderem entrar em repouso.
+- **Disco fora de uso até voltar.** Com a falha confirmada, o disco deixa de receber cópias e os outros assumem. Ele volta sozinho depois de passar no teste de gravação e de mostrar o conteúdo que o banco registra nele. Assim, a pasta vazia que aparece entre o `umount` e o `mount` não recebe backups. Depois disso, as cópias que faltam são refeitas.
+- **Remontar é manual.** O servidor não remonta discos: use `umount -l` e `mount`, ou reinicie. Se trocar o disco por um novo e vazio, reinicie o servidor para ele ser aceito.
+
 **v10.6.4** — a rotina da meia-noite ganhou um nome novo.
 
 - **"Limpeza Noturna" agora se chama "Faxina do sistema".** O nome antigo descrevia só parte da rotina, que também ajusta réplicas do Cloud, verifica a integridade e compacta o banco, e pode ser executada a qualquer hora pela tela **Manutenção**. A descrição do card passa a citar essas etapas. Muda só o texto: o horário, o endpoint `POST /maintenance/nightly-cleanup` e o tipo de job `nightly-cleanup` continuam os mesmos.

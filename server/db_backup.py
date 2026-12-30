@@ -16,7 +16,7 @@ import config
 from cache_state import invalidate_activity
 from database import DATABASE_URL, DB_PATH, SessionLocal, MaintenanceJob, engine, SQLITE_MAINTENANCE_LOCK
 from sqlalchemy import text
-from storage import healthy_volumes, fmt_bytes as _fmt_bytes
+from storage import healthy_volumes, note_io_error, fmt_bytes as _fmt_bytes
 
 log = logging.getLogger("backup-server")
 
@@ -321,6 +321,7 @@ def _run_db_backup(db) -> dict:
         try:
             d.mkdir(exist_ok=True)
         except OSError as e:
+            note_io_error(e)
             log.warning(f"[db-backup] Não foi possível criar {d}: {e}")
             errors.append(f"{d.parent.name}: {e}")
             return False
@@ -330,6 +331,7 @@ def _run_db_backup(db) -> dict:
         try:
             free = shutil.disk_usage(d).free
         except OSError as e:
+            note_io_error(e)
             log.warning(f"[db-backup] Não foi possível verificar espaço em {d}: {e}")
             errors.append(f"{d.parent.name}: não foi possível verificar espaço — {e}")
             return False
@@ -393,6 +395,7 @@ def _run_db_backup(db) -> dict:
                 try:
                     _copy_atomic(staged, dest)
                 except Exception as e:
+                    note_io_error(e)
                     log.error(f"[db-backup] Falha ao copiar para {dest}: {e}")
                     errors.append(f"{d.parent.name}: {e}")
                     continue

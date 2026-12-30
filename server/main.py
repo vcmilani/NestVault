@@ -1,5 +1,5 @@
 """
-NestVault  v10.6.4
+NestVault  v10.7.0
 Otimizacoes de performance:
 - Upload faz streaming para disco (nao carrega na RAM)
 - Hash calculado durante o stream (single-pass)
@@ -176,6 +176,7 @@ import smart
 import stale_alerts
 import storage
 import sysmetrics
+import notify
 import version_diff
 import version_summary
 import stats_panels
@@ -591,6 +592,7 @@ async def lifespan(_: FastAPI):
     ssd_monitor     = asyncio.create_task(_ssd_space_monitor())
     activity_refresh = asyncio.create_task(_activity_refresh_loop())
     system_metrics  = asyncio.create_task(_system_metrics_loop())
+    telegram_queue  = asyncio.create_task(notify.queue_loop())
     sched.scheduler.start()
     sched.reload_rclone_jobs_from_db()
     sched.schedule_daily_digest()
@@ -623,6 +625,7 @@ async def lifespan(_: FastAPI):
     ssd_monitor.cancel()
     activity_refresh.cancel()
     system_metrics.cancel()
+    telegram_queue.cancel()
     cloud_media.indexer.stop()
     version_summary.summarizer.stop()
     sched.scheduler.shutdown(wait=False)
@@ -631,7 +634,7 @@ async def lifespan(_: FastAPI):
 # /docs, /redoc e /openapi.json ficam fechados por padrão (server.expose_docs):
 # descreviam toda a API, com nomes de headers e rotas, sem login.
 _DOCS = {} if config.get("server.expose_docs") else {"docs_url": None, "redoc_url": None, "openapi_url": None}
-app = FastAPI(title="NestVault", version="10.6.4", lifespan=lifespan, **_DOCS)
+app = FastAPI(title="NestVault", version="10.7.0", lifespan=lifespan, **_DOCS)
 app.include_router(rclone_router, prefix="/rclone", tags=["rclone"])
 app.include_router(cloud_ui_router, prefix="/cloud", tags=["cloud"])
 
@@ -1359,7 +1362,8 @@ async def _stream_upload_limited(request: Request, write_dir: Path, db: Session,
     max_bytes, kind = await asyncio.to_thread(_upload_limit, db, user, write_dir)
     _check_content_length(request, max_bytes, kind)
     try:
-        return await _stream_request_to_disk(request, write_dir, max_bytes)
+        with storage.watch_io():
+            return await _stream_request_to_disk(request, write_dir, max_bytes)
     except UploadTooLarge as e:
         raise _oversize_error(kind, e.max_bytes, None) from None
 
@@ -4124,6 +4128,7 @@ def register_batch(req: RegisterBatchRequest, background_tasks: BackgroundTasks,
 
 
 # -- Upload -------------------------------------------------------------------
+@storage.watch_io()
 def _store_new_content(
     sha256: str,
     size: int,

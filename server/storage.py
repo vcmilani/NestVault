@@ -5,7 +5,8 @@ Extracted from main.py so that the cloud backup module can reuse
 volume selection, replication, and encryption logic without
 creating a circular import.
 """
-import os, errno, shutil, logging, asyncio, threading, hashlib, tempfile
+import os, errno, shutil, logging, asyncio, threading, hashlib, tempfile, time
+from contextlib import contextmanager
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -69,6 +70,24 @@ _degraded_volumes: set[Path] = set()
 # recuperação — rereplicate_to_volume não rodava e o disco voltava com cópias a menos.
 _recovered_volumes: set[Path] = set()
 _deg_lock = threading.Lock()
+# Volumes degraded por falha do próprio disco (volume → motivo). Um disco USB que
+# perdeu a energia continua montado e o statvfs pode responder normalmente, então
+# uma leitura de espaço que dá certo não os traz de volta: só check_volumes_once()
+# os devolve, depois de um teste real de gravação. Todo volume daqui está também
+# em _degraded_volumes.
+_io_failed: dict[Path, str] = {}
+# Motivo da última falha de cada volume degraded, para log e alerta.
+_down_reason: dict[Path, str] = {}
+# Ligado por note_io_error(): pede ao volume_health_monitor um teste de gravação já.
+_io_error_pending = threading.Event()
+
+# Erros que dizem que o dispositivo morreu — não que falta espaço ou permissão.
+_DEAD_DISK_ERRNOS = {getattr(errno, n) for n in
+                     ("EIO", "ENODEV", "ENXIO", "EROFS", "EUCLEAN", "ESTALE", "ENOTCONN")
+                     if hasattr(errno, n)}
+# Erros que não dizem nada sobre a saúde do disco.
+_NOT_DISK_ERRNOS = {getattr(errno, n) for n in
+                    ("ENOSPC", "EDQUOT", "EMFILE", "ENFILE", "ENOMEM") if hasattr(errno, n)}
 
 # Volumes que não devem receber escrita nova (upload, réplica, move SSD → HDD,
 # destino de rebalance) enquanto uma migração de disco os esvazia. Sem isso, o
@@ -102,22 +121,213 @@ def _volume_mounted(v: Path) -> bool:
     return True
 
 
+def _mark_down(v: Path, reason: str, disk_failed: bool) -> None:
+    """Tira o volume de uso. disk_failed=True: só um teste de gravação o devolve."""
+    with _deg_lock:
+        if v not in _degraded_volumes:
+            log.error(f"[volume] {v} inacessível ({reason}) — marcado como degraded")
+        _degraded_volumes.add(v)
+        _recovered_volumes.discard(v)
+        _down_reason[v] = reason
+        if disk_failed and v in STORAGE_VOLUMES:
+            _io_failed[v] = reason
+
+
+def _mark_up(v: Path) -> None:
+    with _deg_lock:
+        _io_failed.pop(v, None)
+        _down_reason.pop(v, None)
+        if v in _degraded_volumes:
+            _degraded_volumes.discard(v)
+            _recovered_volumes.add(v)
+
+
+def _read_usage(v: Path):
+    """shutil.disk_usage que recusa total 0: é o que um disco USB que caiu, mas
+    segue montado, responde — e passava por um volume saudável e cheio."""
+    usage = shutil.disk_usage(v)
+    if usage.total <= 0:
+        raise OSError(errno.EIO, "montado, mas com espaço total 0")
+    return usage
+
+
+def _error_text(e: OSError) -> str:
+    return e.strerror or str(e) or e.__class__.__name__
+
+
 def safe_disk_usage(v: Path):
-    try:
-        if REQUIRE_MOUNT and not _volume_mounted(v):
-            raise OSError(errno.ENODEV, f"{v} não está montado")
-        result = shutil.disk_usage(v)
-        with _deg_lock:
-            if v in _degraded_volumes:
-                _degraded_volumes.discard(v)
-                _recovered_volumes.add(v)
-        return result
-    except OSError:
-        with _deg_lock:
-            if v not in _degraded_volumes:
-                log.error(f"[volume] {v} inacessível — marcado como degraded")
-            _degraded_volumes.add(v)
+    if v in _io_failed:
         return None
+    if REQUIRE_MOUNT and not _volume_mounted(v):
+        _mark_down(v, "não está montado", disk_failed=False)
+        return None
+    try:
+        result = _read_usage(v)
+    except OSError as e:
+        _mark_down(v, _error_text(e), disk_failed=e.errno in _DEAD_DISK_ERRNOS)
+        return None
+    if v in _degraded_volumes:
+        _mark_up(v)
+    return result
+
+
+def down_volumes() -> dict[Path, str]:
+    """Volumes de storage fora do ar → motivo."""
+    with _deg_lock:
+        return {v: _down_reason.get(v, "inacessível")
+                for v in STORAGE_VOLUMES if v in _degraded_volumes}
+
+
+# -- Discos que caem montados ---------------------------------------------------
+
+_SYS_DEV_BLOCK = Path("/sys/dev/block")
+
+
+def _block_device_gone(dev: Path) -> bool:
+    """`dev` (diretório do dispositivo no sysfs) sumiu, ou algum disco por baixo dele?
+
+    LUKS/LVM: o dispositivo dm sobrevive à queda do disco USB; quem some é o slave."""
+    if not dev.exists():
+        return True
+    if not (dev / "dm").is_dir():
+        return False
+    try:
+        slaves = list((dev / "slaves").iterdir())
+    except OSError:
+        return False
+    return not slaves or any(_block_device_gone(s) for s in slaves)
+
+
+def _device_gone(v: Path) -> bool:
+    """O volume segue montado, mas o disco não está mais no sistema? Só Linux.
+
+    Consulta apenas o sysfs, então não acorda um HD parado. Na dúvida (btrfs e
+    rede usam major 0; sem /sys) responde False."""
+    if not _SYS_DEV_BLOCK.is_dir():
+        return False
+    try:
+        dev = os.stat(v).st_dev
+        if os.major(dev) == 0:
+            return False
+        return _block_device_gone(_SYS_DEV_BLOCK / f"{os.major(dev)}:{os.minor(dev)}")
+    except OSError:
+        return False
+
+
+def probe_volume(v: Path) -> str | None:
+    """Teste real de gravação (arquivo temporário + fsync). Motivo da falha ou None."""
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=v, prefix="_tmp_probe_")
+        try:
+            os.write(fd, b"nestvault")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        return None if e.errno in _NOT_DISK_ERRNOS else _error_text(e)
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return None
+
+
+def note_io_error(exc: BaseException) -> None:
+    """Uma cópia falhou: pede ao volume_health_monitor que teste os discos.
+
+    Só sinaliza — não atrasa quem copiava nem decide se a culpa é da origem ou do
+    destino; o teste de gravação em cada volume é que responde."""
+    if not isinstance(exc, OSError) or isinstance(exc, (ConnectionError, TimeoutError)):
+        return
+    if exc.errno in _NOT_DISK_ERRNOS:
+        return
+    _io_error_pending.set()
+
+
+@contextmanager
+def watch_io():
+    """Repassa a note_io_error() o OSError que sair do bloco (ou da função decorada)."""
+    try:
+        yield
+    except OSError as e:
+        note_io_error(e)
+        raise
+
+
+def _volume_problem(v: Path, probe: bool, check_content: bool) -> tuple[str, bool] | None:
+    """(motivo, falha do disco?) ou None se está tudo certo. Não altera estado."""
+    if REQUIRE_MOUNT and not _volume_mounted(v):
+        return "não está montado", False
+    try:
+        _read_usage(v)
+    except OSError as e:
+        return _error_text(e), e.errno in _DEAD_DISK_ERRNOS
+    if _device_gone(v):
+        return "o disco sumiu do sistema, mas continua montado", True
+    if probe:
+        reason = probe_volume(v)
+        if reason:
+            return f"falha ao gravar: {reason}", True
+    if check_content:
+        # Entre o umount e o mount o caminho é uma pasta vazia no disco do sistema,
+        # que passa em tudo acima. Aceitá-la mandaria as réplicas para lá.
+        from database import SessionLocal
+        db = SessionLocal()
+        try:
+            if not volume_looks_sane(v, db):
+                return "responde, mas sem o conteúdo esperado (disco não montado?)", True
+        finally:
+            db.close()
+    return None
+
+
+# Um disco que trava (em vez de dar erro) não pode prender o monitor.
+VOLUME_CHECK_TIMEOUT = 120.0
+_check_threads: dict[Path, threading.Thread] = {}
+
+
+def check_volumes_once(probe_all: bool = False) -> None:
+    """Uma rodada de saúde em todos os volumes, em paralelo.
+
+    Volume saudável só recebe teste de gravação com probe_all=True (alguma cópia
+    falhou): gravar a cada minuto impediria os HDs de entrar em repouso. Volume
+    fora do ar é sempre testado antes de voltar."""
+    results: dict[Path, tuple[str, bool] | None] = {}
+
+    def _run(v: Path, probe: bool, check_content: bool) -> None:
+        try:
+            results[v] = _volume_problem(v, probe, check_content)
+        except Exception as e:
+            log.exception(f"[volume] erro ao verificar {v}")
+            # Sem resposta não se muda nada: só impede a volta de quem já estava fora.
+            if v in _degraded_volumes:
+                results[v] = (_down_reason.get(v, str(e)), v in _io_failed)
+
+    started: dict[Path, bool] = {}  # volume → já estava fora do ar?
+    for v in list(STORAGE_VOLUMES):
+        running = _check_threads.get(v)
+        if running is not None and running.is_alive():
+            continue  # ainda preso na rodada anterior; continua fora do ar
+        started[v] = v in _degraded_volumes
+        t = threading.Thread(target=_run, name=f"volume-check-{v.name}", daemon=True,
+                             args=(v, probe_all or started[v], v in _io_failed))
+        _check_threads[v] = t
+        t.start()
+
+    deadline = time.monotonic() + VOLUME_CHECK_TIMEOUT
+    for v, was_down in started.items():
+        _check_threads[v].join(max(0.0, deadline - time.monotonic()))
+        if _check_threads[v].is_alive():
+            _mark_down(v, f"não respondeu em {VOLUME_CHECK_TIMEOUT:.0f} s", disk_failed=True)
+        elif v in results:
+            problem = results[v]
+            if problem is not None:
+                _mark_down(v, *problem)
+            elif was_down:  # quem caiu durante a rodada espera a próxima
+                _mark_up(v)
 
 
 def healthy_volumes() -> list[Path]:
@@ -149,10 +359,16 @@ def _init_volumes() -> None:
         if REQUIRE_MOUNT and not _volume_mounted(v):
             with _deg_lock:
                 _degraded_volumes.add(v)
+                _down_reason[v] = "não está montado"
             log.warning(f"[volume] {v} não está montado — fora do ar até a montagem "
                         f"(backups rclone ficam no SSD cache enquanto isso)")
             continue
-        v.mkdir(parents=True, exist_ok=True)
+        try:
+            v.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            if e.errno not in _DEAD_DISK_ERRNOS:
+                raise
+            _mark_down(v, _error_text(e), disk_failed=True)  # disco morto não impede o boot
 
 
 _init_volumes()
@@ -340,7 +556,8 @@ def pick_volume_last_resort() -> Path:
 
 def content_path(sha256: str, volume: Path) -> Path:
     dest = volume / "_content" / sha256[:2] / sha256
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    with watch_io():
+        dest.parent.mkdir(parents=True, exist_ok=True)
     return dest
 
 
@@ -423,6 +640,7 @@ def publish_content(tmp: Path, dest: Path) -> bool:
     return True
 
 
+@watch_io()
 def copy_verified(src: Path, dest: Path, sha256: str, encrypted: bool,
                   expected_size: int | None = None) -> None:
     """Copia src → dest de forma atômica e conferida.
@@ -560,6 +778,7 @@ def content_matches(path: Path, sha256: str, encrypted: bool, key: bytes | None)
     return h.hexdigest() == sha256
 
 
+@watch_io()
 def stage_content(src: Path, dest: Path, sha256: str, encrypted: bool,
                   key: bytes | None) -> None:
     """Grava `src` (plaintext) em `dest` no formato pedido, conferido e atômico.
@@ -1308,15 +1527,19 @@ def _request_ssd_drain() -> None:
 
 
 async def volume_health_monitor() -> None:
+    import volume_alerts
     # Corpo blindado pelo mesmo motivo do _ssd_space_monitor: uma exceção solta
     # aqui encerrava a task e volume degradado nunca mais era reavaliado.
     while True:
-        await asyncio.sleep(60)
+        # Rodada a cada 60 s, ou em até 5 s quando uma cópia falha.
+        for _ in range(12):
+            await asyncio.sleep(5)
+            if _io_error_pending.is_set():
+                break
         try:
-            with _deg_lock:
-                degraded_snapshot = list(_degraded_volumes)
-            for v in degraded_snapshot:
-                safe_disk_usage(v)  # se voltou, entra em _recovered_volumes
+            probe_all = _io_error_pending.is_set()
+            _io_error_pending.clear()
+            await asyncio.get_running_loop().run_in_executor(None, check_volumes_once, probe_all)
             # Inclui volumes que outro caminho (stats, Atividade, /storage/info)
             # já viu de volta — antes esses saíam de degraded sem re-replicação.
             recovered = drain_recovered_volumes()
@@ -1325,6 +1548,7 @@ async def volume_health_monitor() -> None:
                 asyncio.get_running_loop().run_in_executor(None, rereplicate_to_volume, v)
             if recovered and SSD_CACHE_DIR:
                 await asyncio.get_running_loop().run_in_executor(None, _request_ssd_drain)
+            await asyncio.get_running_loop().run_in_executor(None, volume_alerts.check)
         except Exception:
             log.exception("[volume] Erro no monitor de saúde — seguindo para o próximo ciclo")
 

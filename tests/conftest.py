@@ -33,10 +33,12 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.orm import sessionmaker
 
 import auth as auth_mod
+import notify
 import cloud_replicas as cloud_replicas_mod
 import config as config_mod
 import database as db_mod
 import main as m
+import volume_alerts
 import quota as quota_mod
 import smart as smart_mod
 import storage as storage_mod
@@ -100,12 +102,23 @@ def _make_engine(db_path):
 
 @pytest.fixture(autouse=True)
 def reset_degraded_volumes():
-    m._degraded_volumes.clear()
+    _clear_volume_state()
     _reset_module_caches()
     yield
     _wait_background_stats_refresh()
-    m._degraded_volumes.clear()
+    _clear_volume_state()
     _reset_module_caches()
+
+
+def _clear_volume_state():
+    m._degraded_volumes.clear()
+    storage_mod._io_failed.clear()
+    storage_mod._down_reason.clear()
+    storage_mod._recovered_volumes.clear()
+    storage_mod._check_threads.clear()
+    storage_mod._io_error_pending.clear()
+    volume_alerts._alerted.clear()
+    notify._queue = []  # [] e não None: não lê o arquivo de um teste anterior
 
 
 def _wait_background_stats_refresh():
